@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,12 @@ public:
     int sourceOriginY_{0};
     std::string sourceDeviceName_{};
     bool captureRegion_{false};
+    bool cursorOverlayVisible_{false};
+    int cursorOverlayLeft_{0};
+    int cursorOverlayTop_{0};
+    int cursorOverlayWidth_{0};
+    int cursorOverlayHeight_{0};
+    std::uintptr_t cursorOverlayHandle_{0};
 };
 
 }  // namespace led::host

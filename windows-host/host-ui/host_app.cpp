@@ -48,6 +48,7 @@ constexpr const char* kLiveCaptureStopEventName = "Local\\LanExtendedDisplayHost
 constexpr std::uint16_t kFrameAckPort = 17692;
 constexpr std::uint32_t kMaxDirtyRectsPerFrame = 8;
 constexpr std::uint64_t kSubFrameIdStride = 16;
+constexpr std::uint32_t kLowLatencyUdpSendBufferBytes = 512 * 1024;
 #if defined(_WIN32)
 constexpr const wchar_t* kDriverCreateMonitorEventName = L"Global\\LanExtendedDisplayCreateMonitor";
 constexpr const wchar_t* kDriverDestroyMonitorEventName = L"Global\\LanExtendedDisplayDestroyMonitor";
@@ -353,6 +354,13 @@ struct DirtyRect {
     bool empty{false};
 };
 
+struct CursorActivityTracker {
+    bool initialized{false};
+    bool wasInside{false};
+    int lastX{0};
+    int lastY{0};
+};
+
 DirtyRect fullDirtyRect(std::uint32_t width, std::uint32_t height) {
     return DirtyRect{0, 0, width, height, true, width == 0 || height == 0};
 }
@@ -368,6 +376,57 @@ std::uint64_t elapsedUsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - start).count());
+}
+
+std::uint64_t steadyClockUs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool pollCursorActivity(
+    CursorActivityTracker& tracker,
+    int originX,
+    int originY,
+    std::uint32_t width,
+    std::uint32_t height) {
+#if defined(_WIN32)
+    if (width == 0 || height == 0) {
+        return false;
+    }
+
+    POINT point{};
+    if (!GetCursorPos(&point)) {
+        return false;
+    }
+
+    const int right = originX + static_cast<int>(width);
+    const int bottom = originY + static_cast<int>(height);
+    const bool inside =
+        point.x >= originX &&
+        point.y >= originY &&
+        point.x < right &&
+        point.y < bottom;
+
+    const bool moved =
+        tracker.initialized &&
+        inside &&
+        (point.x != tracker.lastX || point.y != tracker.lastY);
+    const bool entered = tracker.initialized && inside && !tracker.wasInside;
+
+    tracker.initialized = true;
+    tracker.wasInside = inside;
+    tracker.lastX = point.x;
+    tracker.lastY = point.y;
+    return moved || entered;
+#else
+    (void)tracker;
+    (void)originX;
+    (void)originY;
+    (void)width;
+    (void)height;
+    return false;
+#endif
 }
 
 float selectJpegQualityForDirtyRect(
@@ -1458,6 +1517,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     inputReceiver.setReceiveTimeoutMs(200);
     led::host::InputInjector injector(displayManager, backend);
     std::atomic_bool stopInput{false};
+    std::atomic<std::uint64_t> lastInputActivityUs{0};
     led::Status inputStatus;
     const bool diagnosticsEnabled = hostDiagnosticsEnabled();
     std::thread inputThread([&]() {
@@ -1483,6 +1543,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             if (!receiveStatus.isOk()) {
                 continue;
             }
+            lastInputActivityUs.store(steadyClockUs(), std::memory_order_relaxed);
             auto injectStatus = injector.inject(event);
             if (!injectStatus.isOk()) {
                 inputStatus = injectStatus;
@@ -1532,7 +1593,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
           led::logError(status.message());
         return 1;
     }
-    if (const auto sendBufferStatus = socket.setSendBufferBytes(4 * 1024 * 1024); !sendBufferStatus.isOk()) {
+    if (const auto sendBufferStatus = socket.setSendBufferBytes(kLowLatencyUdpSendBufferBytes); !sendBufferStatus.isOk()) {
         led::logWarn("MJPEG UDP send buffer tuning failed: " + sendBufferStatus.message());
     }
     const auto target = led::transport::UdpEndpoint{stream.peerEndpoint().address, ready.rtpPort};
@@ -1559,13 +1620,20 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     const auto idleCaptureProbeFps = std::min<std::uint32_t>(actualFps, 30);
     const auto idleCaptureProbeInterval =
         std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, idleCaptureProbeFps));
-    const auto encodeSubmitFps = std::min<std::uint32_t>(actualFps, 30);
-    const auto encodeSubmitInterval = std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, encodeSubmitFps));
+    const auto calmEncodeSubmitFps = std::min<std::uint32_t>(actualFps, 30);
+    const auto activeEncodeSubmitFps = std::min<std::uint32_t>(actualFps, 45);
+    const auto calmEncodeSubmitInterval =
+        std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, calmEncodeSubmitFps));
+    const auto activeEncodeSubmitInterval =
+        std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, activeEncodeSubmitFps));
+    constexpr auto kInteractiveEncodeWindow = std::chrono::milliseconds(350);
     const bool dirtyRectsEnabled = hostDirtyRectsEnabled();
     led::logInfo(std::string("MJPEG transport update mode: ") +
         (dirtyRectsEnabled ? "dirty-rect experimental" : "stable full-frame"));
     auto nextEncodeSubmitTime = std::chrono::steady_clock::now();
     auto nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
+    CursorActivityTracker cursorActivityTracker;
+    std::uint64_t lastCursorActivityUs = 0;
     std::uint32_t idleFrames = 0;
     bool forceRecoveryFrame = false;
     auto recoverCapture = [&]() -> led::Status {
@@ -1743,7 +1811,19 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         }
 
         const auto preCaptureNow = std::chrono::steady_clock::now();
-        if (idleFrames >= idleDiffWarmupFrames && preCaptureNow < nextIdleCaptureProbeTime) {
+        const bool cursorActivity = pollCursorActivity(
+            cursorActivityTracker,
+            display.originX,
+            display.originY,
+            mode.resolution.width,
+            mode.resolution.height);
+        if (cursorActivity) {
+            lastCursorActivityUs = steadyClockUs();
+            idleFrames = 0;
+            nextIdleCaptureProbeTime = preCaptureNow;
+            nextEncodeSubmitTime = preCaptureNow;
+        }
+        if (!cursorActivity && idleFrames >= idleDiffWarmupFrames && preCaptureNow < nextIdleCaptureProbeTime) {
             ++idleFrames;
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1782,6 +1862,10 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             liveStats.dxgiDirtyFrames.fetch_add(1, std::memory_order_relaxed);
             liveStats.dxgiDirtyRects.fetch_add(frame.captureDirtyRectCount, std::memory_order_relaxed);
             liveStats.dxgiDirtyAreaPixels.fetch_add(frame.captureDirtyAreaPixels, std::memory_order_relaxed);
+        }
+        if (cursorActivity) {
+            frame.dirtyRectsKnown = false;
+            frame.dirtyRects.clear();
         }
 
         const bool startupKeyFrameWindowActive = capturedFrames < startupKeyFrameWindow;
@@ -1853,8 +1937,28 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             continue;
         }
 
+        const auto activityNow = std::chrono::steady_clock::now();
+        const auto lastInputUs = lastInputActivityUs.load(std::memory_order_relaxed);
+        const bool recentInputActivity =
+            lastInputUs != 0 &&
+            steadyClockUs() - lastInputUs <=
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(kInteractiveEncodeWindow).count());
+        const bool recentCursorActivity =
+            lastCursorActivityUs != 0 &&
+            steadyClockUs() - lastCursorActivityUs <=
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(kInteractiveEncodeWindow).count());
+        const bool recentVisualActivity =
+            !idleRefresh &&
+            idleFrames < idleDiffWarmupFrames &&
+            activityNow - nextIdleCaptureProbeTime <= kInteractiveEncodeWindow;
+        const auto currentEncodeSubmitInterval =
+            (recentInputActivity || recentCursorActivity || recentVisualActivity)
+                ? activeEncodeSubmitInterval
+                : calmEncodeSubmitInterval;
         const auto submitNow = std::chrono::steady_clock::now();
-        const bool submitImmediately = forceKeyFrame || idleRefresh || forceRecoveryFrame;
+        const bool submitImmediately = forceKeyFrame || idleRefresh || forceRecoveryFrame || cursorActivity;
         if (!submitImmediately && submitNow < nextEncodeSubmitTime) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1862,7 +1966,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
-        nextEncodeSubmitTime = submitNow + encodeSubmitInterval;
+        nextEncodeSubmitTime = submitNow + currentEncodeSubmitInterval;
 
         bool submittedEncodeTask = false;
         {

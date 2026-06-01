@@ -43,6 +43,7 @@ constexpr std::uint32_t kActiveReceiveTimeoutMs = 1000;
 constexpr std::uint32_t kStartupIdleTimeouts = 12;
 constexpr std::uint32_t kMjpegActiveIdleTimeouts = 300;
 constexpr std::uint16_t kFrameAckPort = 17692;
+constexpr std::uint32_t kLowLatencyUdpReceiveBufferBytes = 512 * 1024;
 
 std::uint16_t parsePort(const char* value, std::uint16_t fallback) {
     try {
@@ -885,6 +886,10 @@ int runReceiveMjpegStreamMode(int argc, char** argv) {
         led::logError(status.message());
         return 1;
     }
+    if (const auto bufferStatus = socket.setReceiveBufferBytes(kLowLatencyUdpReceiveBufferBytes);
+        !bufferStatus.isOk()) {
+        led::logWarn("MJPEG UDP receive buffer tuning failed: " + bufferStatus.message());
+    }
     socket.setReceiveTimeoutMs(kStartupReceiveTimeoutMs);
 
     led::protocol::ClientReady ready;
@@ -1006,8 +1011,14 @@ int runReceiveMjpegStreamMode(int argc, char** argv) {
                 if (latestFrameStop && latestFrames.empty()) {
                     break;
                 }
-                frameToDecode = std::move(latestFrames.front());
-                latestFrames.pop_front();
+                if (latestFrames.size() > 1) {
+                    decodeDropped += latestFrames.size() - 1;
+                    frameToDecode = std::move(latestFrames.back());
+                    latestFrames.clear();
+                } else {
+                    frameToDecode = std::move(latestFrames.front());
+                    latestFrames.pop_front();
+                }
             }
             const auto canvasWidth = frameToDecode.canvasWidth != 0
                 ? frameToDecode.canvasWidth

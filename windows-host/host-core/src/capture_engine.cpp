@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -27,6 +28,23 @@ namespace led::host {
 namespace {
 
 constexpr auto kDxgiFallbackRetryInterval = std::chrono::milliseconds(100);
+constexpr std::uint32_t kCursorKeyColor = 0x00FF00FF;
+
+bool cursorOverlayEnabled() {
+#if defined(_WIN32)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "LED_HOST_CURSOR_OVERLAY") != 0 || value == nullptr) {
+        return false;
+    }
+    const std::string flag = value;
+    std::free(value);
+    return flag == "1";
+#else
+    const char* value = std::getenv("LED_HOST_CURSOR_OVERLAY");
+    return value != nullptr && std::string(value) == "1";
+#endif
+}
 
 std::string hresultText(HRESULT hr, const char* operation) {
     return std::string(operation) + " failed with HRESULT 0x" + std::to_string(static_cast<unsigned long>(hr));
@@ -714,6 +732,182 @@ Status captureDxgiFrame(CaptureEngine& engine, CapturedFrame& frame) {
     return Status::ok();
 }
 
+void markCursorOverlayDirty(CapturedFrame& frame) {
+    frame.dirtyRectsKnown = false;
+    frame.dirtyRects.clear();
+    frame.captureDirtyRectCount = 0;
+    frame.captureDirtyAreaPixels = 0;
+}
+
+bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
+    if (frame.bgra.empty() || frame.width == 0 || frame.height == 0 ||
+        engine.sourceWidth_ == 0 || engine.sourceHeight_ == 0) {
+        return false;
+    }
+
+    CURSORINFO cursorInfo{};
+    cursorInfo.cbSize = sizeof(cursorInfo);
+    if (!GetCursorInfo(&cursorInfo) ||
+        (cursorInfo.flags & CURSOR_SHOWING) == 0 ||
+        cursorInfo.hCursor == nullptr) {
+        if (engine.cursorOverlayVisible_) {
+            markCursorOverlayDirty(frame);
+            engine.cursorOverlayVisible_ = false;
+            engine.cursorOverlayHandle_ = 0;
+        }
+        return false;
+    }
+
+    ICONINFO iconInfo{};
+    if (!GetIconInfo(cursorInfo.hCursor, &iconInfo)) {
+        if (engine.cursorOverlayVisible_) {
+            markCursorOverlayDirty(frame);
+            engine.cursorOverlayVisible_ = false;
+            engine.cursorOverlayHandle_ = 0;
+        }
+        return false;
+    }
+
+    BITMAP bitmap{};
+    HBITMAP sizeBitmap = iconInfo.hbmColor != nullptr ? iconInfo.hbmColor : iconInfo.hbmMask;
+    if (sizeBitmap == nullptr || GetObject(sizeBitmap, sizeof(bitmap), &bitmap) == 0) {
+        if (iconInfo.hbmColor != nullptr) {
+            DeleteObject(iconInfo.hbmColor);
+        }
+        if (iconInfo.hbmMask != nullptr) {
+            DeleteObject(iconInfo.hbmMask);
+        }
+        return false;
+    }
+
+    const int iconWidth = std::max<LONG>(1, bitmap.bmWidth);
+    const int iconHeight = std::max<LONG>(1, iconInfo.hbmColor != nullptr ? bitmap.bmHeight : bitmap.bmHeight / 2);
+    if (iconInfo.hbmColor != nullptr) {
+        DeleteObject(iconInfo.hbmColor);
+    }
+    if (iconInfo.hbmMask != nullptr) {
+        DeleteObject(iconInfo.hbmMask);
+    }
+
+    BITMAPINFO dibInfo{};
+    dibInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    dibInfo.bmiHeader.biWidth = iconWidth;
+    dibInfo.bmiHeader.biHeight = -iconHeight;
+    dibInfo.bmiHeader.biPlanes = 1;
+    dibInfo.bmiHeader.biBitCount = 32;
+    dibInfo.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (dc == nullptr) {
+        return false;
+    }
+    HBITMAP dib = CreateDIBSection(dc, &dibInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib == nullptr || bits == nullptr) {
+        DeleteDC(dc);
+        return false;
+    }
+    HGDIOBJ oldBitmap = SelectObject(dc, dib);
+    auto* pixels = static_cast<std::uint32_t*>(bits);
+    std::fill(pixels, pixels + static_cast<std::size_t>(iconWidth) * iconHeight, kCursorKeyColor);
+    DrawIconEx(dc, 0, 0, cursorInfo.hCursor, iconWidth, iconHeight, 0, nullptr, DI_NORMAL);
+    GdiFlush();
+
+    const int desktopOriginX = engine.captureRegion_ ? engine.sourceOriginX_ : GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int desktopOriginY = engine.captureRegion_ ? engine.sourceOriginY_ : GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int cursorLeft = cursorInfo.ptScreenPos.x - desktopOriginX - static_cast<int>(iconInfo.xHotspot);
+    const int cursorTop = cursorInfo.ptScreenPos.y - desktopOriginY - static_cast<int>(iconInfo.yHotspot);
+    const auto cursorHandle = reinterpret_cast<std::uintptr_t>(cursorInfo.hCursor);
+    const bool cursorIntersects =
+        cursorLeft < static_cast<int>(engine.sourceWidth_) &&
+        cursorTop < static_cast<int>(engine.sourceHeight_) &&
+        cursorLeft + iconWidth > 0 &&
+        cursorTop + iconHeight > 0;
+    const bool cursorChanged =
+        !engine.cursorOverlayVisible_ ||
+        engine.cursorOverlayLeft_ != cursorLeft ||
+        engine.cursorOverlayTop_ != cursorTop ||
+        engine.cursorOverlayWidth_ != iconWidth ||
+        engine.cursorOverlayHeight_ != iconHeight ||
+        engine.cursorOverlayHandle_ != cursorHandle;
+    if (!cursorIntersects) {
+        if (engine.cursorOverlayVisible_) {
+            markCursorOverlayDirty(frame);
+        }
+        engine.cursorOverlayVisible_ = false;
+        engine.cursorOverlayHandle_ = 0;
+        SelectObject(dc, oldBitmap);
+        DeleteObject(dib);
+        DeleteDC(dc);
+        return false;
+    }
+
+    bool drewCursor = false;
+    for (int y = 0; y < iconHeight; ++y) {
+        const int sourceY = cursorTop + y;
+        if (sourceY < 0 || sourceY >= static_cast<int>(engine.sourceHeight_)) {
+            continue;
+        }
+        const auto frameY = scaleCoordinate(static_cast<std::uint32_t>(sourceY), engine.sourceHeight_, frame.height, false);
+        if (frameY >= frame.height) {
+            continue;
+        }
+        for (int x = 0; x < iconWidth; ++x) {
+            const auto pixel = pixels[static_cast<std::size_t>(y) * iconWidth + x];
+            if (pixel == kCursorKeyColor) {
+                continue;
+            }
+            const int sourceX = cursorLeft + x;
+            if (sourceX < 0 || sourceX >= static_cast<int>(engine.sourceWidth_)) {
+                continue;
+            }
+            const auto frameX = scaleCoordinate(static_cast<std::uint32_t>(sourceX), engine.sourceWidth_, frame.width, false);
+            if (frameX >= frame.width) {
+                continue;
+            }
+
+            const auto srcB = static_cast<std::uint8_t>(pixel & 0xFF);
+            const auto srcG = static_cast<std::uint8_t>((pixel >> 8) & 0xFF);
+            const auto srcR = static_cast<std::uint8_t>((pixel >> 16) & 0xFF);
+            auto srcA = static_cast<std::uint8_t>((pixel >> 24) & 0xFF);
+            if (srcA == 0) {
+                srcA = 255;
+            }
+
+            auto* dst = frame.bgra.data() + (static_cast<std::size_t>(frameY) * frame.width + frameX) * 4;
+            dst[0] = static_cast<std::uint8_t>((srcB * srcA + dst[0] * (255 - srcA)) / 255);
+            dst[1] = static_cast<std::uint8_t>((srcG * srcA + dst[1] * (255 - srcA)) / 255);
+            dst[2] = static_cast<std::uint8_t>((srcR * srcA + dst[2] * (255 - srcA)) / 255);
+            dst[3] = 255;
+            drewCursor = true;
+        }
+    }
+
+    SelectObject(dc, oldBitmap);
+    DeleteObject(dib);
+    DeleteDC(dc);
+    if (drewCursor && cursorChanged) {
+        markCursorOverlayDirty(frame);
+    }
+    if (drewCursor) {
+        engine.cursorOverlayVisible_ = true;
+        engine.cursorOverlayLeft_ = cursorLeft;
+        engine.cursorOverlayTop_ = cursorTop;
+        engine.cursorOverlayWidth_ = iconWidth;
+        engine.cursorOverlayHeight_ = iconHeight;
+        engine.cursorOverlayHandle_ = cursorHandle;
+    }
+    return drewCursor;
+}
+
+Status finalizeCapturedFrame(CaptureEngine& engine, CapturedFrame& frame) {
+    frame = engine.latestFrame_;
+    if (cursorOverlayEnabled()) {
+        overlayWindowsCursor(engine, frame);
+    }
+    return Status::ok();
+}
+
 }  // namespace
 #endif
 
@@ -739,6 +933,12 @@ Status startCapture(CaptureEngine& engine, const protocol::Resolution& resolutio
     engine.latestFrame_.width = resolution.width;
     engine.latestFrame_.height = resolution.height;
     engine.latestFrame_.bgra.assign(static_cast<std::size_t>(resolution.width) * resolution.height * 4, 0);
+    engine.cursorOverlayVisible_ = false;
+    engine.cursorOverlayLeft_ = 0;
+    engine.cursorOverlayTop_ = 0;
+    engine.cursorOverlayWidth_ = 0;
+    engine.cursorOverlayHeight_ = 0;
+    engine.cursorOverlayHandle_ = 0;
     engine.startTime_ = std::chrono::steady_clock::now();
 
 #if defined(_WIN32)
@@ -801,8 +1001,7 @@ Status CaptureEngine::captureNextFrame(CapturedFrame& frame) {
                 status = captureDxgiFrame(*this, latestFrame_);
                 if (status.isOk()) {
                     markFullFrameDirty(latestFrame_);
-                    frame = latestFrame_;
-                    return Status::ok();
+                    return finalizeCapturedFrame(*this, frame);
                 }
             }
             const auto dxgiFailure = restartStatus.isOk() ? status.message() : restartStatus.message();
@@ -820,8 +1019,7 @@ Status CaptureEngine::captureNextFrame(CapturedFrame& frame) {
             nextDxgiRetryTime_ = std::chrono::steady_clock::now() + kDxgiFallbackRetryInterval;
             logInfo("host capture engine switched to temporary GDI desktop capture backend");
         } else {
-            frame = latestFrame_;
-            return Status::ok();
+            return finalizeCapturedFrame(*this, frame);
         }
     }
 
@@ -831,8 +1029,7 @@ Status CaptureEngine::captureNextFrame(CapturedFrame& frame) {
             auto status = captureDxgiFrame(*this, latestFrame_);
             if (status.isOk()) {
                 markFullFrameDirty(latestFrame_);
-                frame = latestFrame_;
-                return Status::ok();
+                return finalizeCapturedFrame(*this, frame);
             }
             logWarn("DXGI capture failed immediately after recovery: " + status.message());
         }
@@ -842,10 +1039,12 @@ Status CaptureEngine::captureNextFrame(CapturedFrame& frame) {
     if (!gdiStatus.isOk()) {
         return gdiStatus;
     }
-#endif
 
+    return finalizeCapturedFrame(*this, frame);
+#else
     frame = latestFrame_;
     return Status::ok();
+#endif
 }
 
 Status CaptureEngine::stop() {

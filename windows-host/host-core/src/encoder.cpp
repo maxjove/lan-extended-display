@@ -388,12 +388,17 @@ Status Encoder::startMediaFoundation() {
     bool hardwareTransform = false;
     hr = createSoftwareH264Encoder(&transform);
     if (FAILED(hr) || transform == nullptr) {
+        transform = nullptr;
+        hr = createHardwareH264Encoder(&transform);
+        hardwareTransform = SUCCEEDED(hr) && transform != nullptr;
+    }
+    if (FAILED(hr) || transform == nullptr) {
         MFShutdown();
         if (comInitialized_) {
             CoUninitialize();
             comInitialized_ = false;
         }
-        return Status::unavailable(hresultText(hr, "CoCreateInstance(CMSH264EncoderMFT)"));
+        return Status::unavailable(hresultText(hr, "Create H.264 encoder MFT"));
     }
     unlockAsyncTransformIfNeeded(transform);
 
@@ -488,23 +493,31 @@ EncodedFrame Encoder::encodeMediaFoundation(const CapturedFrame& frame) const {
     encoded.timestampUs = frame.timestampUs;
     encoded.keyFrame = frame.frameId <= 1 || frame.frameId % 60 == 0;
 
+    auto fallback = [&](const std::string& reason) {
+        if (!warnedFallback_) {
+            logWarn("Media Foundation H.264 encode fell back to placeholder: " + reason);
+            warnedFallback_ = true;
+        }
+        return encodePlaceholder(frame);
+    };
+
     auto* transform = static_cast<IMFTransform*>(transform_);
     if (transform == nullptr) {
-        return encodePlaceholder(frame);
+        return fallback("encoder transform is null");
     }
 
     const auto nv12 = bgraToNv12(frame);
     Microsoft::WRL::ComPtr<IMFMediaBuffer> inputBuffer;
     HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &inputBuffer);
     if (FAILED(hr)) {
-        return encodePlaceholder(frame);
+        return fallback(hresultText(hr, "MFCreateMemoryBuffer(input)"));
     }
 
     BYTE* destination = nullptr;
     DWORD maxLength = 0;
     hr = inputBuffer->Lock(&destination, &maxLength, nullptr);
     if (FAILED(hr) || maxLength < nv12.size()) {
-        return encodePlaceholder(frame);
+        return fallback(FAILED(hr) ? hresultText(hr, "Lock(inputBuffer)") : "input buffer too small");
     }
     std::memcpy(destination, nv12.data(), nv12.size());
     inputBuffer->Unlock();
@@ -513,7 +526,7 @@ EncodedFrame Encoder::encodeMediaFoundation(const CapturedFrame& frame) const {
     Microsoft::WRL::ComPtr<IMFSample> inputSample;
     hr = MFCreateSample(&inputSample);
     if (FAILED(hr)) {
-        return encodePlaceholder(frame);
+        return fallback(hresultText(hr, "MFCreateSample(input)"));
     }
     inputSample->AddBuffer(inputBuffer.Get());
     inputSample->SetSampleTime(static_cast<LONGLONG>(frame.timestampUs * 10));
@@ -522,7 +535,7 @@ EncodedFrame Encoder::encodeMediaFoundation(const CapturedFrame& frame) const {
 
     hr = transform->ProcessInput(0, inputSample.Get(), 0);
     if (FAILED(hr)) {
-        return encodePlaceholder(frame);
+        return fallback(hresultText(hr, "ProcessInput"));
     }
 
     MFT_OUTPUT_STREAM_INFO streamInfo{};
