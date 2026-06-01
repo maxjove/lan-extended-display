@@ -154,9 +154,14 @@ struct ParsedFrameAck {
     FrameAckStage stage{FrameAckStage::receive};
 };
 
+struct SentFrameAckInfo {
+    std::chrono::steady_clock::time_point sentAt{};
+    bool fullFrame{false};
+};
+
 struct FrameAckTracker {
     std::mutex mutex;
-    std::unordered_map<std::uint64_t, std::chrono::steady_clock::time_point> sentFrames;
+    std::unordered_map<std::uint64_t, SentFrameAckInfo> sentFrames;
     FrameAckStats receiveStats;
     FrameAckStats renderStats;
     std::chrono::steady_clock::time_point lastReceiveAck{};
@@ -192,12 +197,12 @@ std::optional<ParsedFrameAck> parseFrameAck(const std::string& message) {
     }
 }
 
-void noteFrameSent(FrameAckTracker& tracker, std::uint64_t frameId) {
+void noteFrameSent(FrameAckTracker& tracker, std::uint64_t frameId, bool fullFrame = false) {
     if (frameId == 0) {
         return;
     }
     std::scoped_lock lock(tracker.mutex);
-    tracker.sentFrames[frameId] = std::chrono::steady_clock::now();
+    tracker.sentFrames[frameId] = SentFrameAckInfo{std::chrono::steady_clock::now(), fullFrame};
     if (tracker.sentFrames.size() > 240) {
         const auto cutoff = frameId > 240 ? frameId - 240 : 0;
         for (auto it = tracker.sentFrames.begin(); it != tracker.sentFrames.end();) {
@@ -232,7 +237,7 @@ void noteFrameAck(FrameAckTracker& tracker, const ParsedFrameAck& ack) {
         return;
     }
     const auto rttUs = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(now - found->second).count());
+        std::chrono::duration_cast<std::chrono::microseconds>(now - found->second.sentAt).count());
     updateAckStats(stats, ack.frameId, rttUs);
     if (ack.stage == FrameAckStage::render) {
         tracker.lastRenderAck = now;
@@ -240,13 +245,40 @@ void noteFrameAck(FrameAckTracker& tracker, const ParsedFrameAck& ack) {
         tracker.lastReceiveAck = now;
     }
     if (ack.stage == FrameAckStage::render) {
-        tracker.sentFrames.erase(found);
+        for (auto it = tracker.sentFrames.begin(); it != tracker.sentFrames.end();) {
+            if (it->first <= ack.frameId) {
+                it = tracker.sentFrames.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 }
 
 std::pair<FrameAckStats, FrameAckStats> snapshotFrameAckStats(FrameAckTracker& tracker) {
     std::scoped_lock lock(tracker.mutex);
     return {tracker.receiveStats, tracker.renderStats};
+}
+
+bool consumeOverdueDirtyFrameAck(
+    FrameAckTracker& tracker,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds timeout) {
+    std::scoped_lock lock(tracker.mutex);
+    bool overdue = false;
+    for (auto it = tracker.sentFrames.begin(); it != tracker.sentFrames.end();) {
+        if (tracker.renderStats.lastFrameId != 0 && it->first <= tracker.renderStats.lastFrameId) {
+            it = tracker.sentFrames.erase(it);
+            continue;
+        }
+        if (!it->second.fullFrame && now - it->second.sentAt >= timeout) {
+            overdue = true;
+            it = tracker.sentFrames.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return overdue;
 }
 
 bool frameAckTimedOut(
@@ -1740,6 +1772,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     std::uint64_t lastCursorActivityUs = 0;
     std::uint32_t idleFrames = 0;
     bool forceRecoveryFrame = false;
+    auto lastDirtyFrameAckRecovery = std::chrono::steady_clock::time_point{};
     auto recoverCapture = [&]() -> led::Status {
         for (int attempt = 0; attempt < 180 && !stopEvent.requested(); ++attempt) {
             signalDriverCreateMonitor();
@@ -1843,7 +1876,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                     break;
                 }
 
-                noteFrameSent(frameAckTracker, packetFrameId);
+                noteFrameSent(frameAckTracker, packetFrameId, dirty.fullFrame);
                 bool sendOk = true;
                 const auto sendStart = std::chrono::steady_clock::now();
                 for (const auto& packet : packets) {
@@ -1912,6 +1945,17 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             forceRecoveryFrame = true;
             idleFrames = 0;
             nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
+        }
+        constexpr auto kDirtyFrameAckRecoveryTimeout = std::chrono::milliseconds(180);
+        constexpr auto kDirtyFrameAckRecoveryCooldown = std::chrono::milliseconds(900);
+        if (loopNow - lastDirtyFrameAckRecovery >= kDirtyFrameAckRecoveryCooldown &&
+            consumeOverdueDirtyFrameAck(frameAckTracker, loopNow, kDirtyFrameAckRecoveryTimeout)) {
+            previousFrame = {};
+            forceRecoveryFrame = true;
+            idleFrames = 0;
+            nextIdleCaptureProbeTime = loopNow;
+            nextEncodeSubmitTime = loopNow;
+            lastDirtyFrameAckRecovery = loopNow;
         }
 
         const auto preCaptureNow = std::chrono::steady_clock::now();
