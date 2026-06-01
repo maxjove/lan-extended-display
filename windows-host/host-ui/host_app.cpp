@@ -361,6 +361,16 @@ struct CursorActivityTracker {
     int lastY{0};
 };
 
+struct CursorActivity {
+    bool active{false};
+    bool currentInside{false};
+    bool previousInside{false};
+    int currentX{0};
+    int currentY{0};
+    int previousX{0};
+    int previousY{0};
+};
+
 DirtyRect fullDirtyRect(std::uint32_t width, std::uint32_t height) {
     return DirtyRect{0, 0, width, height, true, width == 0 || height == 0};
 }
@@ -384,7 +394,7 @@ std::uint64_t steadyClockUs() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-bool pollCursorActivity(
+CursorActivity pollCursorActivity(
     CursorActivityTracker& tracker,
     int originX,
     int originY,
@@ -392,12 +402,12 @@ bool pollCursorActivity(
     std::uint32_t height) {
 #if defined(_WIN32)
     if (width == 0 || height == 0) {
-        return false;
+        return {};
     }
 
     POINT point{};
     if (!GetCursorPos(&point)) {
-        return false;
+        return {};
     }
 
     const int right = originX + static_cast<int>(width);
@@ -413,20 +423,76 @@ bool pollCursorActivity(
         inside &&
         (point.x != tracker.lastX || point.y != tracker.lastY);
     const bool entered = tracker.initialized && inside && !tracker.wasInside;
+    CursorActivity activity;
+    activity.active = moved || entered;
+    activity.currentInside = inside;
+    activity.previousInside = tracker.initialized && tracker.wasInside;
+    activity.currentX = point.x;
+    activity.currentY = point.y;
+    activity.previousX = tracker.lastX;
+    activity.previousY = tracker.lastY;
 
     tracker.initialized = true;
     tracker.wasInside = inside;
     tracker.lastX = point.x;
     tracker.lastY = point.y;
-    return moved || entered;
+    return activity;
 #else
     (void)tracker;
     (void)originX;
     (void)originY;
     (void)width;
     (void)height;
-    return false;
+    return {};
 #endif
+}
+
+void appendCursorPointDirtyRect(
+    led::host::CapturedFrame& frame,
+    int screenX,
+    int screenY,
+    int originX,
+    int originY) {
+    if (frame.width == 0 || frame.height == 0) {
+        return;
+    }
+
+    constexpr int kCursorDirtyRadius = 64;
+    const int localX = screenX - originX;
+    const int localY = screenY - originY;
+    const int left = std::clamp(localX - kCursorDirtyRadius, 0, static_cast<int>(frame.width));
+    const int top = std::clamp(localY - kCursorDirtyRadius, 0, static_cast<int>(frame.height));
+    const int right = std::clamp(localX + kCursorDirtyRadius, 0, static_cast<int>(frame.width));
+    const int bottom = std::clamp(localY + kCursorDirtyRadius, 0, static_cast<int>(frame.height));
+    if (right <= left || bottom <= top) {
+        return;
+    }
+
+    frame.dirtyRects.push_back(led::host::CaptureDirtyRect{
+        static_cast<std::uint32_t>(left),
+        static_cast<std::uint32_t>(top),
+        static_cast<std::uint32_t>(right - left),
+        static_cast<std::uint32_t>(bottom - top),
+    });
+    ++frame.captureDirtyRectCount;
+    frame.captureDirtyAreaPixels +=
+        static_cast<std::uint64_t>(right - left) * static_cast<std::uint64_t>(bottom - top);
+}
+
+void appendCursorMotionDirtyRects(
+    led::host::CapturedFrame& frame,
+    int originX,
+    int originY,
+    const CursorActivity& cursorActivity) {
+    if (!cursorActivity.active || !frame.dirtyRectsKnown) {
+        return;
+    }
+    if (cursorActivity.previousInside) {
+        appendCursorPointDirtyRect(frame, cursorActivity.previousX, cursorActivity.previousY, originX, originY);
+    }
+    if (cursorActivity.currentInside) {
+        appendCursorPointDirtyRect(frame, cursorActivity.currentX, cursorActivity.currentY, originX, originY);
+    }
 }
 
 float selectJpegQualityForDirtyRect(
@@ -1659,7 +1725,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     const auto idleCaptureProbeInterval =
         std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, idleCaptureProbeFps));
     const auto calmEncodeSubmitFps = std::min<std::uint32_t>(actualFps, 30);
-    const auto activeEncodeSubmitFps = std::min<std::uint32_t>(actualFps, 45);
+    const auto activeEncodeSubmitFps = actualFps;
     const auto calmEncodeSubmitInterval =
         std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, calmEncodeSubmitFps));
     const auto activeEncodeSubmitInterval =
@@ -1849,13 +1915,13 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         }
 
         const auto preCaptureNow = std::chrono::steady_clock::now();
-        const bool cursorActivity = pollCursorActivity(
+        const auto cursorActivity = pollCursorActivity(
             cursorActivityTracker,
             display.originX,
             display.originY,
             mode.resolution.width,
             mode.resolution.height);
-        if (cursorActivity) {
+        if (cursorActivity.active) {
             lastCursorActivityUs = steadyClockUs();
             idleFrames = 0;
             nextIdleCaptureProbeTime = preCaptureNow;
@@ -1875,12 +1941,12 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                     std::chrono::duration_cast<std::chrono::microseconds>(kInteractiveEncodeWindow).count());
         const bool activeCapturePacing =
             forceRecoveryFrame ||
-            cursorActivity ||
+            cursorActivity.active ||
             recentInputForCapture ||
             recentCursorForCapture ||
             idleFrames < idleDiffWarmupFrames;
         const auto currentFrameInterval = activeCapturePacing ? activeFrameInterval : calmFrameInterval;
-        if (!cursorActivity && idleFrames >= idleDiffWarmupFrames && preCaptureNow < nextIdleCaptureProbeTime) {
+        if (!cursorActivity.active && idleFrames >= idleDiffWarmupFrames && preCaptureNow < nextIdleCaptureProbeTime) {
             ++idleFrames;
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -1920,10 +1986,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             liveStats.dxgiDirtyRects.fetch_add(frame.captureDirtyRectCount, std::memory_order_relaxed);
             liveStats.dxgiDirtyAreaPixels.fetch_add(frame.captureDirtyAreaPixels, std::memory_order_relaxed);
         }
-        if (cursorActivity) {
-            frame.dirtyRectsKnown = false;
-            frame.dirtyRects.clear();
-        }
+        appendCursorMotionDirtyRects(frame, display.originX, display.originY, cursorActivity);
 
         const bool startupKeyFrameWindowActive = capturedFrames < startupKeyFrameWindow;
         const auto keyFrameInterval =
@@ -2018,7 +2081,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 ? activeEncodeSubmitInterval
                 : calmEncodeSubmitInterval;
         const auto submitNow = std::chrono::steady_clock::now();
-        const bool submitImmediately = forceKeyFrame || idleRefresh || forceRecoveryFrame || cursorActivity;
+        const bool submitImmediately = forceKeyFrame || idleRefresh || forceRecoveryFrame || cursorActivity.active;
         if (!submitImmediately && submitNow < nextEncodeSubmitTime) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);

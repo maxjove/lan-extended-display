@@ -29,6 +29,7 @@ namespace {
 
 constexpr auto kDxgiFallbackRetryInterval = std::chrono::milliseconds(100);
 constexpr std::uint32_t kCursorKeyColor = 0x00FF00FF;
+constexpr int kCursorDirtyPaddingPixels = 4;
 
 bool cursorOverlayEnabled() {
 #if defined(_WIN32)
@@ -732,11 +733,56 @@ Status captureDxgiFrame(CaptureEngine& engine, CapturedFrame& frame) {
     return Status::ok();
 }
 
-void markCursorOverlayDirty(CapturedFrame& frame) {
-    frame.dirtyRectsKnown = false;
-    frame.dirtyRects.clear();
-    frame.captureDirtyRectCount = 0;
-    frame.captureDirtyAreaPixels = 0;
+void appendCursorOverlayDirtyRect(
+    CaptureEngine& engine,
+    CapturedFrame& frame,
+    int left,
+    int top,
+    int width,
+    int height) {
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    appendScaledDirtyRect(
+        frame,
+        left - kCursorDirtyPaddingPixels,
+        top - kCursorDirtyPaddingPixels,
+        left + width + kCursorDirtyPaddingPixels,
+        top + height + kCursorDirtyPaddingPixels,
+        engine.sourceWidth_,
+        engine.sourceHeight_);
+}
+
+void markCursorOverlayDirty(
+    CaptureEngine& engine,
+    CapturedFrame& frame,
+    bool includeNewCursor,
+    int newCursorLeft = 0,
+    int newCursorTop = 0,
+    int newCursorWidth = 0,
+    int newCursorHeight = 0) {
+    if (!frame.dirtyRectsKnown) {
+        return;
+    }
+    if (engine.cursorOverlayVisible_) {
+        appendCursorOverlayDirtyRect(
+            engine,
+            frame,
+            engine.cursorOverlayLeft_,
+            engine.cursorOverlayTop_,
+            engine.cursorOverlayWidth_,
+            engine.cursorOverlayHeight_);
+    }
+    if (includeNewCursor) {
+        appendCursorOverlayDirtyRect(
+            engine,
+            frame,
+            newCursorLeft,
+            newCursorTop,
+            newCursorWidth,
+            newCursorHeight);
+    }
+    refreshCaptureDirtyStats(frame);
 }
 
 bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
@@ -751,7 +797,7 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
         (cursorInfo.flags & CURSOR_SHOWING) == 0 ||
         cursorInfo.hCursor == nullptr) {
         if (engine.cursorOverlayVisible_) {
-            markCursorOverlayDirty(frame);
+            markCursorOverlayDirty(engine, frame, false);
             engine.cursorOverlayVisible_ = false;
             engine.cursorOverlayHandle_ = 0;
         }
@@ -761,7 +807,7 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
     ICONINFO iconInfo{};
     if (!GetIconInfo(cursorInfo.hCursor, &iconInfo)) {
         if (engine.cursorOverlayVisible_) {
-            markCursorOverlayDirty(frame);
+            markCursorOverlayDirty(engine, frame, false);
             engine.cursorOverlayVisible_ = false;
             engine.cursorOverlayHandle_ = 0;
         }
@@ -832,7 +878,7 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
         engine.cursorOverlayHandle_ != cursorHandle;
     if (!cursorIntersects) {
         if (engine.cursorOverlayVisible_) {
-            markCursorOverlayDirty(frame);
+            markCursorOverlayDirty(engine, frame, false);
         }
         engine.cursorOverlayVisible_ = false;
         engine.cursorOverlayHandle_ = 0;
@@ -887,7 +933,7 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
     DeleteObject(dib);
     DeleteDC(dc);
     if (drewCursor && cursorChanged) {
-        markCursorOverlayDirty(frame);
+        markCursorOverlayDirty(engine, frame, true, cursorLeft, cursorTop, iconWidth, iconHeight);
     }
     if (drewCursor) {
         engine.cursorOverlayVisible_ = true;
