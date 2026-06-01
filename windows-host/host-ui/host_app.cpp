@@ -1968,26 +1968,13 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         }
         nextEncodeSubmitTime = submitNow + currentEncodeSubmitInterval;
 
-        bool submittedEncodeTask = false;
         {
             std::scoped_lock lock(encodeMutex);
             if (pendingEncodeTask.has_value()) {
                 liveStats.encodeTasksDropped.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                previousFrame = frame;
-                pendingEncodeTask = MjpegEncodeTask{std::move(frame), std::move(dirtyRects), idleRefresh};
-                submittedEncodeTask = true;
             }
-        }
-        if (!submittedEncodeTask) {
-            forceRecoveryFrame = true;
-            idleFrames = 0;
-            nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
-            nextEncodeSubmitTime = std::chrono::steady_clock::now();
-            ++capturedFrames;
-            nextFrameTime += frameInterval;
-            std::this_thread::sleep_until(nextFrameTime);
-            continue;
+            previousFrame = frame;
+            pendingEncodeTask = MjpegEncodeTask{std::move(frame), std::move(dirtyRects), idleRefresh};
         }
         encodeCv.notify_one();
 
