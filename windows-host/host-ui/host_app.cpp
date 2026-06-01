@@ -65,6 +65,15 @@ bool hostDiagnosticsEnabled() {
     return flag == "1" || flag == "true" || flag == "TRUE" || flag == "on" || flag == "ON";
 }
 
+bool hostDirtyRectsEnabled() {
+    const char* value = std::getenv("LED_HOST_DIRTY_RECTS");
+    if (value == nullptr) {
+        return false;
+    }
+    const std::string flag = value;
+    return flag == "1" || flag == "true" || flag == "TRUE" || flag == "on" || flag == "ON";
+}
+
 bool signalDriverEvent(const wchar_t* eventName) {
 #if defined(_WIN32)
     HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
@@ -1543,15 +1552,18 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     led::host::CapturedFrame previousFrame;
     const auto startupKeyFrameInterval = std::max<std::uint32_t>(1, actualFps / 5);
     const auto startupKeyFrameWindow = std::max<std::uint32_t>(1, actualFps * 3);
-    const auto activeKeyFrameInterval = std::max<std::uint32_t>(1, actualFps * 5);
-    const auto idleKeyFrameInterval = std::max<std::uint32_t>(1, actualFps * 8);
+    const auto activeKeyFrameInterval = std::max<std::uint32_t>(1, actualFps / 2);
+    const auto idleKeyFrameInterval = std::max<std::uint32_t>(1, actualFps * 2);
     const auto idleDiffWarmupFrames = std::max<std::uint32_t>(1, actualFps / 3);
-    const auto idleDiffProbeInterval = std::max<std::uint32_t>(1, actualFps / 15);
-    const auto idleCaptureProbeFps = std::min<std::uint32_t>(actualFps, 20);
+    const auto idleDiffProbeInterval = std::uint32_t{1};
+    const auto idleCaptureProbeFps = std::min<std::uint32_t>(actualFps, 30);
     const auto idleCaptureProbeInterval =
         std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, idleCaptureProbeFps));
     const auto encodeSubmitFps = std::min<std::uint32_t>(actualFps, 30);
     const auto encodeSubmitInterval = std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, encodeSubmitFps));
+    const bool dirtyRectsEnabled = hostDirtyRectsEnabled();
+    led::logInfo(std::string("MJPEG transport update mode: ") +
+        (dirtyRectsEnabled ? "dirty-rect experimental" : "stable full-frame"));
     auto nextEncodeSubmitTime = std::chrono::steady_clock::now();
     auto nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
     std::uint32_t idleFrames = 0;
@@ -1794,6 +1806,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
+        const bool wokeFromIdle = idleFrames >= idleDiffWarmupFrames;
         const auto dirtyStart = std::chrono::steady_clock::now();
         std::vector<DirtyRect> dirtyRects = forceKeyFrame
             ? std::vector<DirtyRect>{fullDirtyRect(frame.width, frame.height)}
@@ -1805,6 +1818,10 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             liveStats.nativeDirtyFrames.fetch_add(1, std::memory_order_relaxed);
         } else if (!forceKeyFrame) {
             liveStats.tileDiffFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!dirtyRectsEnabled &&
+            !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
+            dirtyRects = {fullDirtyRect(frame.width, frame.height)};
         }
         bool idleRefresh = false;
         if (dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty)) {
@@ -1822,6 +1839,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 continue;
             }
         } else {
+            if (wokeFromIdle && !forceKeyFrame) {
+                dirtyRects = {fullDirtyRect(frame.width, frame.height)};
+            }
             idleFrames = 0;
             nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
         }
@@ -1844,13 +1864,26 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         }
         nextEncodeSubmitTime = submitNow + encodeSubmitInterval;
 
+        bool submittedEncodeTask = false;
         {
             std::scoped_lock lock(encodeMutex);
             if (pendingEncodeTask.has_value()) {
                 liveStats.encodeTasksDropped.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                previousFrame = frame;
+                pendingEncodeTask = MjpegEncodeTask{std::move(frame), std::move(dirtyRects), idleRefresh};
+                submittedEncodeTask = true;
             }
-            previousFrame = frame;
-            pendingEncodeTask = MjpegEncodeTask{std::move(frame), std::move(dirtyRects), idleRefresh};
+        }
+        if (!submittedEncodeTask) {
+            forceRecoveryFrame = true;
+            idleFrames = 0;
+            nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
+            nextEncodeSubmitTime = std::chrono::steady_clock::now();
+            ++capturedFrames;
+            nextFrameTime += frameInterval;
+            std::this_thread::sleep_until(nextFrameTime);
+            continue;
         }
         encodeCv.notify_one();
 

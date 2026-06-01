@@ -994,7 +994,7 @@ int runReceiveMjpegStreamMode(int argc, char** argv) {
     std::deque<led::transport::ReassembledMjpegFrame> latestFrames;
     bool latestFrameStop = false;
     led::Status directDecodeStatus = led::Status::ok();
-    constexpr std::size_t kMaxQueuedMjpegFrames = 32;
+    constexpr std::size_t kMaxQueuedMjpegFrames = 2;
     std::thread directDecodeThread([&]() {
         std::vector<std::uint8_t> pixels;
         bool receivedKeyFrame = false;
@@ -1118,6 +1118,14 @@ int runReceiveMjpegStreamMode(int argc, char** argv) {
 #if defined(LED_HAS_LIBJPEG)
         {
             std::lock_guard<std::mutex> lock(latestFrameMutex);
+            const bool keyFrame = frame.keyFrame ||
+                (frame.rectX == 0 && frame.rectY == 0 &&
+                 (frame.rectWidth == 0 || frame.rectWidth == frame.canvasWidth) &&
+                 (frame.rectHeight == 0 || frame.rectHeight == frame.canvasHeight));
+            if (keyFrame && !latestFrames.empty()) {
+                decodeDropped += latestFrames.size();
+                latestFrames.clear();
+            }
             if (latestFrames.size() >= kMaxQueuedMjpegFrames) {
                 latestFrames.pop_front();
                 ++decodeDropped;
