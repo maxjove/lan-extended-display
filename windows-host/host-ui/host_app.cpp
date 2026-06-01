@@ -69,10 +69,10 @@ bool hostDiagnosticsEnabled() {
 bool hostDirtyRectsEnabled() {
     const char* value = std::getenv("LED_HOST_DIRTY_RECTS");
     if (value == nullptr) {
-        return false;
+        return true;
     }
     const std::string flag = value;
-    return flag == "1" || flag == "true" || flag == "TRUE" || flag == "on" || flag == "ON";
+    return !(flag == "0" || flag == "false" || flag == "FALSE" || flag == "off" || flag == "OFF");
 }
 
 bool signalDriverEvent(const wchar_t* eventName) {
@@ -552,6 +552,39 @@ std::vector<DirtyRect> reduceDirtyRects(
         return {unionRect};
     }
     return rects;
+}
+
+std::vector<DirtyRect> reduceToSafeSingleDirtyRect(
+    std::vector<DirtyRect> rects,
+    std::uint32_t frameWidth,
+    std::uint32_t frameHeight,
+    double fullFrameAreaRatio) {
+    if (rects.empty()) {
+        return {};
+    }
+
+    DirtyRect merged{};
+    bool hasMerged = false;
+    for (const auto& rect : rects) {
+        if (rect.empty) {
+            continue;
+        }
+        if (rect.fullFrame) {
+            return {fullDirtyRect(frameWidth, frameHeight)};
+        }
+        merged = hasMerged ? unionDirtyRects(merged, rect) : rect;
+        hasMerged = true;
+    }
+    if (!hasMerged) {
+        return {};
+    }
+
+    const auto fullArea = static_cast<double>(frameWidth) * static_cast<double>(frameHeight);
+    if (fullArea <= 0.0 || static_cast<double>(dirtyRectArea(merged)) / fullArea >= fullFrameAreaRatio) {
+        return {fullDirtyRect(frameWidth, frameHeight)};
+    }
+    merged.fullFrame = false;
+    return {merged};
 }
 
 std::vector<DirtyRect> computeNativeDirtyRects(
@@ -1634,7 +1667,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     constexpr auto kInteractiveEncodeWindow = std::chrono::milliseconds(350);
     const bool dirtyRectsEnabled = hostDirtyRectsEnabled();
     led::logInfo(std::string("MJPEG transport update mode: ") +
-        (dirtyRectsEnabled ? "dirty-rect experimental" : "stable full-frame"));
+        (dirtyRectsEnabled ? "safe single dirty-rect" : "stable full-frame"));
     auto nextEncodeSubmitTime = std::chrono::steady_clock::now();
     auto nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
     CursorActivityTracker cursorActivityTracker;
@@ -1930,6 +1963,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         if (!dirtyRectsEnabled &&
             !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
             dirtyRects = {fullDirtyRect(frame.width, frame.height)};
+        } else if (dirtyRectsEnabled &&
+            !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
+            dirtyRects = reduceToSafeSingleDirtyRect(std::move(dirtyRects), frame.width, frame.height, 0.60);
         }
         bool idleRefresh = false;
         if (dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty)) {
