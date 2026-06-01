@@ -43,7 +43,7 @@ constexpr std::uint32_t kActiveReceiveTimeoutMs = 1000;
 constexpr std::uint32_t kStartupIdleTimeouts = 12;
 constexpr std::uint32_t kMjpegActiveIdleTimeouts = 300;
 constexpr std::uint16_t kFrameAckPort = 17692;
-constexpr std::uint32_t kLowLatencyUdpReceiveBufferBytes = 512 * 1024;
+constexpr std::uint32_t kLowLatencyUdpReceiveBufferBytes = 2 * 1024 * 1024;
 
 std::uint16_t parsePort(const char* value, std::uint16_t fallback) {
     try {

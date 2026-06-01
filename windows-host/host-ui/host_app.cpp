@@ -48,7 +48,7 @@ constexpr const char* kLiveCaptureStopEventName = "Local\\LanExtendedDisplayHost
 constexpr std::uint16_t kFrameAckPort = 17692;
 constexpr std::uint32_t kMaxDirtyRectsPerFrame = 8;
 constexpr std::uint64_t kSubFrameIdStride = 16;
-constexpr std::uint32_t kLowLatencyUdpSendBufferBytes = 512 * 1024;
+constexpr std::uint32_t kLowLatencyUdpSendBufferBytes = 2 * 1024 * 1024;
 #if defined(_WIN32)
 constexpr const wchar_t* kDriverCreateMonitorEventName = L"Global\\LanExtendedDisplayCreateMonitor";
 constexpr const wchar_t* kDriverDestroyMonitorEventName = L"Global\\LanExtendedDisplayDestroyMonitor";
@@ -412,6 +412,54 @@ std::uint64_t dirtyRectArea(const DirtyRect& rect) {
         return 0;
     }
     return static_cast<std::uint64_t>(rect.width) * rect.height;
+}
+
+std::uint64_t totalDirtyRectArea(const std::vector<DirtyRect>& rects) {
+    std::uint64_t area = 0;
+    for (const auto& rect : rects) {
+        area += dirtyRectArea(rect);
+    }
+    return area;
+}
+
+double sampledFrameDifferenceRatio(
+    const led::host::CapturedFrame& current,
+    const led::host::CapturedFrame& previous,
+    std::uint32_t sampleStep,
+    std::uint32_t pixelDifferenceThreshold) {
+    constexpr std::uint32_t kBytesPerPixel = 4;
+    if (sampleStep == 0 ||
+        current.width == 0 ||
+        current.height == 0 ||
+        current.width != previous.width ||
+        current.height != previous.height ||
+        current.bgra.empty() ||
+        previous.bgra.empty() ||
+        current.bgra.size() != previous.bgra.size()) {
+        return 0.0;
+    }
+
+    std::uint64_t changedSamples = 0;
+    std::uint64_t totalSamples = 0;
+    for (std::uint32_t y = sampleStep / 2; y < current.height; y += sampleStep) {
+        for (std::uint32_t x = sampleStep / 2; x < current.width; x += sampleStep) {
+            const auto offset = (static_cast<std::size_t>(y) * current.width + x) * kBytesPerPixel;
+            const auto* currentPixel = current.bgra.data() + offset;
+            const auto* previousPixel = previous.bgra.data() + offset;
+            const auto blueDiff = std::abs(static_cast<int>(currentPixel[0]) - static_cast<int>(previousPixel[0]));
+            const auto greenDiff = std::abs(static_cast<int>(currentPixel[1]) - static_cast<int>(previousPixel[1]));
+            const auto redDiff = std::abs(static_cast<int>(currentPixel[2]) - static_cast<int>(previousPixel[2]));
+            if (static_cast<std::uint32_t>(redDiff + greenDiff + blueDiff) >= pixelDifferenceThreshold) {
+                ++changedSamples;
+            }
+            ++totalSamples;
+        }
+    }
+
+    if (totalSamples == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(changedSamples) / static_cast<double>(totalSamples);
 }
 
 std::uint64_t elapsedUsSince(std::chrono::steady_clock::time_point start) {
@@ -1749,7 +1797,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     led::host::CapturedFrame previousFrame;
     const auto startupKeyFrameInterval = std::max<std::uint32_t>(1, actualFps / 5);
     const auto startupKeyFrameWindow = std::max<std::uint32_t>(1, actualFps * 3);
-    const auto activeKeyFrameInterval = std::max<std::uint32_t>(1, actualFps / 2);
+    const auto activeKeyFrameInterval = std::max<std::uint32_t>(1, actualFps);
     const auto idleKeyFrameInterval = std::max<std::uint32_t>(1, actualFps * 2);
     const auto idleDiffWarmupFrames = std::max<std::uint32_t>(1, actualFps / 3);
     const auto idleDiffProbeInterval = std::uint32_t{1};
@@ -1772,7 +1820,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     std::uint64_t lastCursorActivityUs = 0;
     std::uint32_t idleFrames = 0;
     bool forceRecoveryFrame = false;
+    std::uint32_t sceneChangeFullRefreshFramesRemaining = 0;
     auto lastDirtyFrameAckRecovery = std::chrono::steady_clock::time_point{};
+    auto lastLargeChangeFullRefresh = std::chrono::steady_clock::time_point{};
     auto recoverCapture = [&]() -> led::Status {
         for (int attempt = 0; attempt < 180 && !stopEvent.requested(); ++attempt) {
             signalDriverCreateMonitor();
@@ -1946,8 +1996,8 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             idleFrames = 0;
             nextIdleCaptureProbeTime = std::chrono::steady_clock::now();
         }
-        constexpr auto kDirtyFrameAckRecoveryTimeout = std::chrono::milliseconds(180);
-        constexpr auto kDirtyFrameAckRecoveryCooldown = std::chrono::milliseconds(900);
+        constexpr auto kDirtyFrameAckRecoveryTimeout = std::chrono::milliseconds(140);
+        constexpr auto kDirtyFrameAckRecoveryCooldown = std::chrono::milliseconds(450);
         if (loopNow - lastDirtyFrameAckRecovery >= kDirtyFrameAckRecoveryCooldown &&
             consumeOverdueDirtyFrameAck(frameAckTracker, loopNow, kDirtyFrameAckRecoveryTimeout)) {
             previousFrame = {};
@@ -2062,6 +2112,53 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 ? computeNativeDirtyRects(frame, 16, 0.70)
                 : computeDirtyRects(frame, previousFrame, 16, 0.70));
         liveStats.dirtyUs.fetch_add(elapsedUsSince(dirtyStart), std::memory_order_relaxed);
+        bool sceneChangeFullRefresh = false;
+        if (!forceKeyFrame &&
+            dirtyRectsEnabled &&
+            sceneChangeFullRefreshFramesRemaining == 0 &&
+            !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
+            constexpr double kSceneChangeSampleRatio = 0.16;
+            constexpr std::uint32_t kSceneChangeSampleStep = 32;
+            constexpr std::uint32_t kSceneChangePixelDifferenceThreshold = 72;
+            const auto sceneChangeRatio = sampledFrameDifferenceRatio(
+                frame,
+                previousFrame,
+                kSceneChangeSampleStep,
+                kSceneChangePixelDifferenceThreshold);
+            if (sceneChangeRatio >= kSceneChangeSampleRatio) {
+                sceneChangeFullRefreshFramesRemaining = 3;
+            }
+        }
+        if (!forceKeyFrame &&
+            dirtyRectsEnabled &&
+            sceneChangeFullRefreshFramesRemaining > 0 &&
+            !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
+            dirtyRects = {fullDirtyRect(frame.width, frame.height)};
+            sceneChangeFullRefresh = true;
+            --sceneChangeFullRefreshFramesRemaining;
+            lastLargeChangeFullRefresh = loopNow;
+        }
+        bool largeChangeFullRefresh = false;
+        if (!forceKeyFrame &&
+            !sceneChangeFullRefresh &&
+            dirtyRectsEnabled &&
+            !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
+            constexpr std::uint64_t kLargeChangeDirtyPercent = 4;
+            constexpr auto kLargeChangeFullRefreshCooldown = std::chrono::milliseconds(90);
+            const auto frameArea = static_cast<std::uint64_t>(frame.width) * frame.height;
+            const auto computedDirtyArea = totalDirtyRectArea(dirtyRects);
+            const auto captureDirtyArea = frame.captureDirtyAreaPixels;
+            const bool largeComputedChange =
+                frameArea > 0 && computedDirtyArea * 100 >= frameArea * kLargeChangeDirtyPercent;
+            const bool largeNativeChange =
+                frameArea > 0 && captureDirtyArea * 100 >= frameArea * kLargeChangeDirtyPercent;
+            if ((largeComputedChange || largeNativeChange) &&
+                loopNow - lastLargeChangeFullRefresh >= kLargeChangeFullRefreshCooldown) {
+                dirtyRects = {fullDirtyRect(frame.width, frame.height)};
+                largeChangeFullRefresh = true;
+                lastLargeChangeFullRefresh = loopNow;
+            }
+        }
         if (!forceKeyFrame && frame.dirtyRectsKnown) {
             liveStats.nativeDirtyFrames.fetch_add(1, std::memory_order_relaxed);
         } else if (!forceKeyFrame) {
@@ -2070,7 +2167,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         if (!dirtyRectsEnabled &&
             !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
             dirtyRects = {fullDirtyRect(frame.width, frame.height)};
-        } else if (dirtyRectsEnabled &&
+        } else if (!sceneChangeFullRefresh &&
+            !largeChangeFullRefresh &&
+            dirtyRectsEnabled &&
             !(dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty))) {
             dirtyRects = reduceToSafeSingleDirtyRect(std::move(dirtyRects), frame.width, frame.height, 0.60);
         }
@@ -2125,7 +2224,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 ? activeEncodeSubmitInterval
                 : calmEncodeSubmitInterval;
         const auto submitNow = std::chrono::steady_clock::now();
-        const bool submitImmediately = forceKeyFrame || idleRefresh || forceRecoveryFrame || cursorActivity.active;
+        const bool submitImmediately =
+            forceKeyFrame || idleRefresh || forceRecoveryFrame || sceneChangeFullRefresh ||
+            largeChangeFullRefresh || cursorActivity.active;
         if (!submitImmediately && submitNow < nextEncodeSubmitTime) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
