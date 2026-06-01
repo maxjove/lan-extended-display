@@ -1601,7 +1601,12 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     std::atomic_bool stopAck{false};
     FrameAckTracker frameAckTracker;
     auto frameAckThread = startFrameAckListener(frameAckTracker, stopAck);
-    const auto frameInterval = std::chrono::microseconds(1000000 / actualFps);
+    const auto activeCaptureFps = actualFps;
+    const auto calmCaptureFps = std::min<std::uint32_t>(actualFps, 30);
+    const auto activeFrameInterval =
+        std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, activeCaptureFps));
+    const auto calmFrameInterval =
+        std::chrono::microseconds(1000000 / std::max<std::uint32_t>(1, calmCaptureFps));
     const auto clientLivenessTimeout = std::chrono::seconds(60);
     auto nextFrameTime = std::chrono::steady_clock::now();
     auto lastVideoStatsLog = nextFrameTime;
@@ -1823,12 +1828,31 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             nextIdleCaptureProbeTime = preCaptureNow;
             nextEncodeSubmitTime = preCaptureNow;
         }
+        const auto activityClockUs = steadyClockUs();
+        const auto recentInputUs = lastInputActivityUs.load(std::memory_order_relaxed);
+        const bool recentInputForCapture =
+            recentInputUs != 0 &&
+            activityClockUs - recentInputUs <=
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(kInteractiveEncodeWindow).count());
+        const bool recentCursorForCapture =
+            lastCursorActivityUs != 0 &&
+            activityClockUs - lastCursorActivityUs <=
+                static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(kInteractiveEncodeWindow).count());
+        const bool activeCapturePacing =
+            forceRecoveryFrame ||
+            cursorActivity ||
+            recentInputForCapture ||
+            recentCursorForCapture ||
+            idleFrames < idleDiffWarmupFrames;
+        const auto currentFrameInterval = activeCapturePacing ? activeFrameInterval : calmFrameInterval;
         if (!cursorActivity && idleFrames >= idleDiffWarmupFrames && preCaptureNow < nextIdleCaptureProbeTime) {
             ++idleFrames;
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
             liveStats.idleCaptureSkippedFrames.fetch_add(1, std::memory_order_relaxed);
-            nextFrameTime += frameInterval;
+            nextFrameTime += currentFrameInterval;
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
@@ -1886,7 +1910,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
             liveStats.idleDiffSkippedFrames.fetch_add(1, std::memory_order_relaxed);
-            nextFrameTime += frameInterval;
+            nextFrameTime += currentFrameInterval;
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
@@ -1918,7 +1942,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             } else {
                 ++capturedFrames;
                 liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
-                nextFrameTime += frameInterval;
+                nextFrameTime += currentFrameInterval;
                 std::this_thread::sleep_until(nextFrameTime);
                 continue;
             }
@@ -1932,7 +1956,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         if (dirtyRects.empty() || (dirtyRects.size() == 1 && dirtyRects.front().empty)) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
-            nextFrameTime += frameInterval;
+            nextFrameTime += currentFrameInterval;
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
@@ -1962,7 +1986,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         if (!submitImmediately && submitNow < nextEncodeSubmitTime) {
             ++capturedFrames;
             liveStats.skippedFrames.fetch_add(1, std::memory_order_relaxed);
-            nextFrameTime += frameInterval;
+            nextFrameTime += currentFrameInterval;
             std::this_thread::sleep_until(nextFrameTime);
             continue;
         }
@@ -2062,6 +2086,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                           (static_cast<double>(snapshot.dirtyAreaPixels) * 100.0 /
                            (static_cast<double>(capturedFrames) * mode.resolution.width * mode.resolution.height)))
                       << " fps_target=" << actualFps
+                      << " capture_fps=" << (activeCapturePacing ? activeCaptureFps : calmCaptureFps)
                       << " receive_ack_count=" << receiveAckStats.acks
                       << " receive_ack_avg_ms=" << (receiveAckStats.averageRttUs / 1000.0)
                       << " receive_ack_max_ms=" << (receiveAckStats.maxRttUs / 1000.0)
@@ -2073,7 +2098,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
             previousLiveSnapshot = snapshot;
             lastVideoStatsLog = now;
         }
-        nextFrameTime += frameInterval;
+        nextFrameTime += currentFrameInterval;
         std::this_thread::sleep_until(nextFrameTime);
     }
 
