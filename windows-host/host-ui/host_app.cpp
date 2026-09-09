@@ -1,3 +1,4 @@
+#include "session_safety.h"
 #include "led/common/logger.h"
 #include "led/host/display_manager.h"
 #include "led/host/cursor_suppressor.h"
@@ -913,8 +914,10 @@ struct MjpegEncodeTask {
     bool idleRefresh{false};
 };
 
-std::thread startFrameAckListener(FrameAckTracker& tracker, std::atomic_bool& stop) {
-    return std::thread([&tracker, &stop]() {
+std::thread startFrameAckListener(FrameAckTracker& tracker, std::atomic_bool& stop, std::atomic<int>* failure = nullptr) {
+    return std::thread([&tracker, &stop, failure]() {
+        std::atomic<int> ignoredFailure{0};
+        led::host::guardWorker(failure ? *failure : ignoredFailure, "ACK", [&]() {
         led::transport::UdpSocket socket;
         auto status = socket.bind(kFrameAckPort);
         if (!status.isOk()) {
@@ -937,6 +940,7 @@ std::thread startFrameAckListener(FrameAckTracker& tracker, std::atomic_bool& st
             }
         }
         socket.close();
+        });
     });
 }
 
@@ -1699,7 +1703,9 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     std::atomic<std::uint64_t> lastInputActivityUs{0};
     led::Status inputStatus;
     const bool diagnosticsEnabled = hostDiagnosticsEnabled();
+    std::atomic<int> workerFailure{0};
     std::thread inputThread([&]() {
+        led::host::guardWorker(workerFailure, "input", [&]() {
         auto lastStatsLog = std::chrono::steady_clock::now();
         while (!stopInput.load() && !stopEvent.requested()) {
             led::protocol::InputEvent event;
@@ -1730,6 +1736,11 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 return;
             }
         }
+        });
+    });
+    led::host::ScopeExit inputJoin([&]() {
+        stopInput = true;
+        if (inputThread.joinable()) inputThread.join();
     });
     auto stopInputThread = [&]() {
         stopInput = true;
@@ -1752,6 +1763,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     }
 
     led::host::CaptureEngine capture;
+    led::host::ScopeExit captureCleanup([&]() { capture.stop(); });
     const auto& display = displayManager.virtualDisplay();
       status = capture.startRegion(mode.resolution, display.originX, display.originY, display.deviceName);
       if (!status.isOk()) {
@@ -1779,7 +1791,11 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
 
     std::atomic_bool stopAck{false};
     FrameAckTracker frameAckTracker;
-    auto frameAckThread = startFrameAckListener(frameAckTracker, stopAck);
+    auto frameAckThread = startFrameAckListener(frameAckTracker, stopAck, &workerFailure);
+    led::host::ScopeExit ackJoin([&]() {
+        stopAck = true;
+        if (frameAckThread.joinable()) frameAckThread.join();
+    });
     const auto activeCaptureFps = actualFps;
     const auto calmCaptureFps = std::min<std::uint32_t>(actualFps, 30);
     const auto activeFrameInterval =
@@ -1858,6 +1874,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
     led::Status encodeWorkerStatus = led::Status::ok();
     std::mutex encodeStatusMutex;
     std::thread encodeThread([&]() {
+        led::host::guardWorker(workerFailure, "encode", [&]() {
         led::host::EncodedJpegFrame jpeg;
         while (true) {
             MjpegEncodeTask task;
@@ -1969,9 +1986,19 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
                 liveStats.idleRefreshFrames.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        });
+    });
+    led::host::ScopeExit encodeJoin([&]() {
+        {
+            std::scoped_lock lock(encodeMutex);
+            encodeStop = true;
+            pendingEncodeTask.reset();
+        }
+        encodeCv.notify_one();
+        if (encodeThread.joinable()) encodeThread.join();
     });
 
-    while (!stopEvent.requested() && (frameCount == 0 || capturedFrames < frameCount)) {
+    while (workerFailure.load() == 0 && !stopEvent.requested() && (frameCount == 0 || capturedFrames < frameCount)) {
         const auto loopNow = std::chrono::steady_clock::now();
         if (stream.peerClosed()) {
             status = led::Status::unavailable("MJPEG client control connection closed");
@@ -2346,22 +2373,10 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
         std::this_thread::sleep_until(nextFrameTime);
     }
 
-    {
-        std::scoped_lock lock(encodeMutex);
-        encodeStop = true;
-        pendingEncodeTask.reset();
-    }
-    encodeCv.notify_one();
-    if (encodeThread.joinable()) {
-        encodeThread.join();
-    }
-
+    encodeJoin.run();
     socket.close();
-      capture.stop();
-      stopAck = true;
-      if (frameAckThread.joinable()) {
-          frameAckThread.join();
-      }
+    captureCleanup.run();
+    ackJoin.run();
       stopInputThread();
       displayManager.destroyVirtualDisplay();
       displayManager.restoreDisplayLayout();
@@ -2370,6 +2385,7 @@ int runServeMjpegCaptureMode(int argc, char** argv) {
       if (status.isOk() && !inputStatus.isOk()) {
           status = inputStatus;
       }
+    if (workerFailure.load() != 0) return workerFailure.load();
     if (!status.isOk()) {
         led::logError(status.message());
         return 1;
@@ -2757,7 +2773,7 @@ int runSkeletonMode() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     enableProcessDpiAwareness();
     std::cout.setf(std::ios::unitbuf);
     std::cerr.setf(std::ios::unitbuf);
@@ -2805,4 +2821,19 @@ int main(int argc, char** argv) {
     }
 
     return runSkeletonMode();
+}
+
+catch (const std::bad_alloc&) {
+    std::fputs("host main: memory allocation failed (bad_alloc)\n", stderr);
+    return 2;
+}
+catch (const std::exception& error) {
+    std::fputs("host main: unexpected exception: ", stderr);
+    std::fputs(error.what(), stderr);
+    std::fputs("\n", stderr);
+    return 3;
+}
+catch (...) {
+    std::fputs("host main: unknown exception\n", stderr);
+    return 3;
 }

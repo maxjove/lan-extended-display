@@ -1,4 +1,5 @@
 build/
+build-safety/
 build-idd/
 out/
 .tmp/

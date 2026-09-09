@@ -24,3 +24,6 @@ add_executable(led_tcp_signaling_loopback_smoke
 find_package(Threads REQUIRED)
 
 target_link_libraries(led_tcp_signaling_loopback_smoke PRIVATE led_common Threads::Threads)
+
+add_executable(led_session_safety_smoke session_safety_smoke.cpp)
+target_link_libraries(led_session_safety_smoke PRIVATE Threads::Threads)

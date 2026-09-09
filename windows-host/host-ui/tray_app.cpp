@@ -54,6 +54,8 @@ constexpr DWORD kHostReadyTimeoutMs = 5000;
 constexpr DWORD kHotRestartClientConnectTimeoutMs = 6000;
 constexpr DWORD kHostReadyProbeIntervalMs = 100;
 constexpr int kMaxRecoveryAttempts = 120;
+constexpr DWORD kRecoveryHealthySessionMs = 60000;
+DWORD g_recoveryHealthySince{0};
 constexpr const wchar_t* kWindowClassName = L"LanExtendedDisplayTrayWindow";
 constexpr const wchar_t* kSingleInstanceMutexName = L"Local\\LanExtendedDisplayTraySingleInstance";
 constexpr const wchar_t* kStopEventName = L"Local\\LanExtendedDisplayHostStop";
@@ -943,6 +945,11 @@ bool hostStillRunning() {
     if (wait == WAIT_TIMEOUT) {
         return true;
     }
+    DWORD exitCode = 0;
+    if (GetExitCodeProcess(g_host.process.hProcess, &exitCode)) {
+        logTray(L"host process exited pid=%lu generation=%llu exit=%lu (0x%08lx)",
+            g_host.process.dwProcessId, static_cast<unsigned long long>(g_hostGeneration), exitCode, exitCode);
+    }
     CloseHandle(g_host.process.hThread);
     CloseHandle(g_host.process.hProcess);
     g_host = {};
@@ -995,6 +1002,19 @@ void setStopEvent() {
     }
 }
 
+void rotateHostLog(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return;
+    if (info.nFileSizeHigh == 0 && info.nFileSizeLow < 8 * 1024 * 1024) return;
+    for (int i = 3; i >= 1; --i) {
+        const auto from = i == 1 ? path : path + L"." + std::to_wstring(i - 1);
+        const auto to = path + L"." + std::to_wstring(i);
+        if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            logTray(L"log rotation failed path=%ls gle=%lu", from.c_str(), GetLastError());
+        }
+    }
+}
+
 bool startHost(HWND window) {
     if (hostStillRunning()) {
         logTray(L"host already running");
@@ -1017,20 +1037,22 @@ bool startHost(HWND window) {
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
     const auto directory = executableDirectory();
+    rotateHostLog(directory + L"\\led_host_app.out.log");
+    rotateHostLog(directory + L"\\led_host_app.err.log");
     g_hostStdout = CreateFileW(
         (directory + L"\\led_host_app.out.log").c_str(),
-        GENERIC_WRITE,
+        FILE_APPEND_DATA,
         FILE_SHARE_READ,
         &security,
-        CREATE_ALWAYS,
+        OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     g_hostStderr = CreateFileW(
         (directory + L"\\led_host_app.err.log").c_str(),
-        GENERIC_WRITE,
+        FILE_APPEND_DATA,
         FILE_SHARE_READ,
         &security,
-        CREATE_ALWAYS,
+        OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (g_hostStdout == INVALID_HANDLE_VALUE) {
@@ -1038,6 +1060,19 @@ bool startHost(HWND window) {
     }
     if (g_hostStderr == INVALID_HANDLE_VALUE) {
         g_hostStderr = nullptr;
+    }
+    SYSTEMTIME sessionTime{};
+    GetLocalTime(&sessionTime);
+    char sessionMarker[160]{};
+    const int markerSize = std::snprintf(sessionMarker, sizeof(sessionMarker),
+        "\r\n--- host session %04u-%02u-%02u %02u:%02u:%02u generation=%llu ---\r\n",
+        sessionTime.wYear, sessionTime.wMonth, sessionTime.wDay,
+        sessionTime.wHour, sessionTime.wMinute, sessionTime.wSecond,
+        static_cast<unsigned long long>(g_hostGeneration + 1));
+    if (markerSize > 0 && markerSize < static_cast<int>(sizeof(sessionMarker))) {
+        DWORD written = 0;
+        if (g_hostStdout) WriteFile(g_hostStdout, sessionMarker, markerSize, &written, nullptr);
+        if (g_hostStderr) WriteFile(g_hostStderr, sessionMarker, markerSize, &written, nullptr);
     }
     startup.hStdOutput = g_hostStdout;
     startup.hStdError = g_hostStderr;
@@ -1087,6 +1122,7 @@ bool startHost(HWND window) {
 
     g_host.process = process;
     g_host.started = true;
+    g_recoveryHealthySince = 0;
     const auto hostGeneration = ++g_hostGeneration;
     logTray(
         L"host process started pid=%lu generation=%llu jpeg_quality=%d diagnostics=%ls",
@@ -1150,6 +1186,7 @@ void resetRecoveryState() {
     g_recoveryArmAfterTick = 0;
     g_recoveryNotBeforeTick = 0;
     g_recoveryAttempts = 0;
+    g_recoveryHealthySince = 0;
 }
 
 void beginRecovery(HWND window, const wchar_t* reason) {
@@ -1161,7 +1198,7 @@ void beginRecovery(HWND window, const wchar_t* reason) {
         g_recoveryTargetWasOffline = true;
         g_lastRecoveryAttemptTick = 0;
         g_recoveryNotBeforeTick = GetTickCount() + kRecoveryFirstAttemptDelayMs;
-        g_recoveryAttempts = 0;
+        g_recoveryHealthySince = 0;
         logTray(L"auto recovery armed after %ls target=%ls", reason, utf8ToWide(g_selectedClientIp).c_str());
         showBalloon(window, L"Reconnecting extended display", L"Network or client session was interrupted. Waiting for the Linux client to return.");
     }
@@ -1180,6 +1217,19 @@ void pollRecovery(HWND window) {
 
     const DWORD now = GetTickCount();
     const bool targetOnline = deviceSeenRecently(g_selectedClientIp);
+    // Only a continuously connected session can clear repeated failures.
+    if (g_recoveryAttempts > 0 && hostRunning && !g_recoveryPending && targetOnline &&
+        hostControlClientConnected(g_selectedClientIp)) {
+        if (g_recoveryHealthySince == 0) g_recoveryHealthySince = now;
+        if (now - g_recoveryHealthySince >= kRecoveryHealthySessionMs) {
+            logTray(L"recovery attempts reset after healthy session attempts=%d", g_recoveryAttempts);
+            g_recoveryAttempts = 0;
+            g_recoveryHealthySince = 0;
+        }
+    } else {
+        g_recoveryHealthySince = 0;
+    }
+
 
     if (!g_recoveryArmed) {
         if (hostRunning && g_recoveryArmAfterTick != 0 &&
@@ -1239,6 +1289,14 @@ void pollRecovery(HWND window) {
         return;
     }
 
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory) && memory.ullAvailPageFile < 512ULL * 1024 * 1024) {
+        logTray(L"auto recovery deferred: available system commit=%llu bytes",
+            static_cast<unsigned long long>(memory.ullAvailPageFile));
+        g_lastRecoveryAttemptTick = now;
+        return;
+    }
     ++g_recoveryAttempts;
     g_lastRecoveryAttemptTick = now;
     logTray(

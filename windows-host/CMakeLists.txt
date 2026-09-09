@@ -47,6 +47,13 @@ add_executable(led_host_app
 
 target_link_libraries(led_host_app PRIVATE led_host_core Threads::Threads)
 
+# Keep matching symbols for optimized production crash dumps.
+if(MSVC)
+    target_compile_options(led_host_core PRIVATE /Zi)
+    target_compile_options(led_host_app PRIVATE /Zi)
+    target_link_options(led_host_app PRIVATE /DEBUG:FULL)
+endif()
+
 if(WIN32)
     add_executable(led_host_tray WIN32
         host-ui/tray_app.cpp)
