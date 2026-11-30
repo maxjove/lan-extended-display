@@ -32,19 +32,15 @@ constexpr std::uint32_t kCursorKeyColor = 0x00FF00FF;
 constexpr int kCursorDirtyPaddingPixels = 4;
 
 bool cursorOverlayEnabled() {
-#if defined(_WIN32)
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, "LED_HOST_CURSOR_OVERLAY") != 0 || value == nullptr) {
-        return false;
-    }
-    const std::string flag = value;
-    std::free(value);
-    return flag == "1";
-#else
-    const char* value = std::getenv("LED_HOST_CURSOR_OVERLAY");
-    return value != nullptr && std::string(value) == "1";
-#endif
+    // The Linux viewer hides its native pointer. Always provide the Windows
+    // pointer unless explicitly disabled for a capture backend that embeds it.
+    // Read once: allocating an environment string on every frame is unnecessary.
+    static const bool enabled = [] {
+        char value[16]{};
+        const DWORD length = GetEnvironmentVariableA("LED_HOST_CURSOR_OVERLAY", value, sizeof(value));
+        return length != 1 || value[0] != '0';
+    }();
+    return enabled;
 }
 
 std::string hresultText(HRESULT hr, const char* operation) {
@@ -793,15 +789,21 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
 
     CURSORINFO cursorInfo{};
     cursorInfo.cbSize = sizeof(cursorInfo);
-    if (!GetCursorInfo(&cursorInfo) ||
-        (cursorInfo.flags & CURSOR_SHOWING) == 0 ||
-        cursorInfo.hCursor == nullptr) {
+    if (!GetCursorInfo(&cursorInfo)) {
         if (engine.cursorOverlayVisible_) {
             markCursorOverlayDirty(engine, frame, false);
             engine.cursorOverlayVisible_ = false;
             engine.cursorOverlayHandle_ = 0;
         }
         return false;
+    }
+
+    // Remote-control software can hide the OS pointer entirely. The viewer
+    // also hides its local pointer, so retain a visible desktop pointer in
+    // the video without changing any global Windows cursor settings.
+    if ((cursorInfo.flags & CURSOR_SHOWING) == 0 || cursorInfo.hCursor == nullptr) {
+        cursorInfo.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+        if (cursorInfo.hCursor == nullptr) return false;
     }
 
     ICONINFO iconInfo{};
@@ -936,6 +938,11 @@ bool overlayWindowsCursor(CaptureEngine& engine, CapturedFrame& frame) {
         markCursorOverlayDirty(engine, frame, true, cursorLeft, cursorTop, iconWidth, iconHeight);
     }
     if (drewCursor) {
+        static bool loggedFirstOverlay = false;
+        if (!loggedFirstOverlay) {
+            led::logInfo("Windows cursor composited into captured video frame");
+            loggedFirstOverlay = true;
+        }
         engine.cursorOverlayVisible_ = true;
         engine.cursorOverlayLeft_ = cursorLeft;
         engine.cursorOverlayTop_ = cursorTop;
