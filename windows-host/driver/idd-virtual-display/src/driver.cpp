@@ -5,6 +5,8 @@
 #include <dxgi.h>
 #include <dxgi1_6.h>
 #include <initguid.h>
+#include <wrl/client.h>
+#include "boot_frame.h"
 
 namespace {
 
@@ -184,6 +186,83 @@ void FillTargetModes(IDDCX_TARGET_MODE* modes, UINT capacity, UINT* outCount) {
     *outCount = kModeCount;
 }
 
+// No desktop capture APIs. Only the current LED monitor's own swap-chain is
+// eligible. CPU readback is active while the boot sender polls the device.
+SRWLOCK g_frameLock = SRWLOCK_INIT;
+BootFrameInfo g_frame{};
+BYTE g_framePixels[kBootFrameBytes];
+volatile LONG64 g_lastReaderTick = 0;
+
+void InvalidateBootFrame() {
+    AcquireSRWLockExclusive(&g_frameLock);
+    if (g_frame.width) {
+        ++g_frame.sequence;
+        g_frame.width = g_frame.height = 0;
+    }
+    ReleaseSRWLockExclusive(&g_frameLock);
+}
+
+void NTAPI ReadBootFrame(WDFDEVICE, WDFREQUEST request, size_t outputSize, size_t, ULONG code) {
+    if (code != kReadBootFrame) {
+        WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    UINT64* previous = nullptr;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(UINT64), reinterpret_cast<void**>(&previous), nullptr);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(request, status);
+        return;
+    }
+    const UINT64 lastSequence = *previous;
+    InterlockedExchange64(&g_lastReaderTick, GetTickCount64());
+    AcquireSRWLockShared(&g_frameLock);
+    const ULONG bytes = outputSize == sizeof(BootFrameInfo) || lastSequence == g_frame.sequence
+        ? 0 : g_frame.width * g_frame.height * 4;
+    BootFrameInfo* output = nullptr;
+    const size_t size = sizeof(BootFrameInfo) + bytes;
+    status = WdfRequestRetrieveOutputBuffer(request, size, reinterpret_cast<void**>(&output), nullptr);
+    if (NT_SUCCESS(status)) {
+        *output = g_frame;
+        if (bytes) CopyMemory(output + 1, g_framePixels, bytes);
+    }
+    ReleaseSRWLockShared(&g_frameLock);
+    WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? size : 0);
+}
+
+bool CopyBootFrame(ID3D11Device* device, ID3D11DeviceContext* context, const IDDCX_METADATA& frame,
+                   Microsoft::WRL::ComPtr<ID3D11Texture2D>& staging) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Texture2D> texture;
+    if (frame.HwProtectedSurface || !frame.pSurface || FAILED(frame.pSurface->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (!desc.Width || !desc.Height || UINT64(desc.Width) * desc.Height > kBootFrameBytes / 4 ||
+        desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1) return false;
+    D3D11_TEXTURE2D_DESC cached{};
+    if (staging) staging->GetDesc(&cached);
+    if (cached.Width != desc.Width || cached.Height != desc.Height) {
+        staging.Reset();
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
+    }
+    context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    AcquireSRWLockExclusive(&g_frameLock);
+    const UINT stride = desc.Width * 4;
+    for (UINT row = 0; row < desc.Height; ++row) {
+        CopyMemory(g_framePixels + row * stride, static_cast<BYTE*>(mapped.pData) + row * mapped.RowPitch, stride);
+    }
+    g_frame.width = desc.Width;
+    g_frame.height = desc.Height;
+    ++g_frame.sequence;
+    ReleaseSRWLockExclusive(&g_frameLock);
+    context->Unmap(staging.Get(), 0);
+    return true;
+}
+
 DWORD WINAPI SwapChainThreadProc(void* context) {
     auto* pump = static_cast<SwapChainPump*>(context);
     IDDCX_SWAPCHAIN swapChain = pump->swapChain;
@@ -199,6 +278,9 @@ DWORD WINAPI SwapChainThreadProc(void* context) {
     DebugLog(L"Swap-chain device set");
 
     HANDLE waitHandles[2] = {pump->surfaceEvent, pump->stopEvent};
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> gpu;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    pump->d3dDevice->GetImmediateContext(&gpu);
 
     for (;;) {
         if (WaitForSingleObject(pump->stopEvent, 0) == WAIT_OBJECT_0) {
@@ -216,6 +298,13 @@ DWORD WINAPI SwapChainThreadProc(void* context) {
             continue;
         }
         if (SUCCEEDED(acquireResult)) {
+            const auto readerTick = InterlockedCompareExchange64(&g_lastReaderTick, 0, 0);
+            if (readerTick && GetTickCount64() - readerTick < 4000) {
+                if (!CopyBootFrame(pump->d3dDevice, gpu.Get(), buffer.MetaData, staging)) InvalidateBootFrame();
+            } else if (staging) {
+                staging.Reset();
+                InvalidateBootFrame();
+            }
             if (buffer.MetaData.pSurface != nullptr) {
                 buffer.MetaData.pSurface->Release();
             }
@@ -227,6 +316,7 @@ DWORD WINAPI SwapChainThreadProc(void* context) {
         break;
     }
 
+    InvalidateBootFrame();
     WdfObjectDelete(reinterpret_cast<WDFOBJECT>(swapChain));
     return 0;
 }
@@ -768,6 +858,7 @@ NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT deviceInit) 
 
     IDD_CX_CLIENT_CONFIG iddConfig;
     IDD_CX_CLIENT_CONFIG_INIT(&iddConfig);
+    iddConfig.EvtIddCxDeviceIoControl = ReadBootFrame;
     iddConfig.EvtIddCxAdapterInitFinished = EvtIddAdapterInitFinished;
     iddConfig.EvtIddCxAdapterCommitModes = EvtIddAdapterCommitModes;
     iddConfig.EvtIddCxParseMonitorDescription = EvtIddParseMonitorDescription;
@@ -807,6 +898,8 @@ NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT deviceInit) 
     g_state.wdfDevice = device;
     LeaveCriticalSection(&g_stateLock);
 
+    status = WdfDeviceCreateDeviceInterface(device, &kBootFrameInterface, nullptr);
+    if (!NT_SUCCESS(status)) return status;
     status = StartControlChannel(&g_state.control);
     if (!NT_SUCCESS(status)) {
         DebugLogStatus(L"StartControlChannel failed", status);

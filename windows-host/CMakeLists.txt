@@ -55,6 +55,8 @@ if(MSVC)
 endif()
 
 if(WIN32)
+    add_executable(led_boot_frames host-ui/boot_frames.cpp)
+    target_link_libraries(led_boot_frames PRIVATE led_host_core cfgmgr32 powrprof uuid)
     add_executable(led_host_tray WIN32
         host-ui/tray_app.cpp)
 

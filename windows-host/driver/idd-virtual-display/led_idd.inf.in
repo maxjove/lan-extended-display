@@ -4,7 +4,7 @@ Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
 CatalogFile=led_idd.cat
-DriverVer=05/29/2026,0.1.1.0
+DriverVer=11/30/2026,0.1.2.0
 PnpLockdown=1
 
 [DestinationDirs]
@@ -34,7 +34,7 @@ led_idd.dll
 [LedIdd_HardwareDeviceSettings]
 HKR,,UpperFilters,%REG_MULTI_SZ%,"IndirectKmd"
 HKR,"WUDF","DeviceGroupId",%REG_SZ%,"LedIddGroup"
-HKR,,Security,,"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)"
+HKR,,Security,,"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)(A;;GR;;;LS)"
 
 [LedIdd_Install.NT.Services]
 AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall

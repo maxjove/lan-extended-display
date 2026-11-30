@@ -112,6 +112,17 @@ class ClientController:
             env.setdefault("XAUTHORITY", os.path.expanduser("~/.Xauthority"))
             print(f"starting client for host {host} control={control_port} input={input_port}", flush=True)
             self.process = subprocess.Popen(command, env=env, start_new_session=True)
+            # A sleeping boot connection may have lost SSH before handover.
+            # Reclaim the display on the first normal connection after it.
+            try:
+                os.unlink("/run/user/{}/led-boot-display.owner".format(os.getuid()))
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    subprocess.run(["xset", "dpms", "force", "on"], env=env, timeout=2, check=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"could not wake boot display: {exc}", flush=True)
             self.last_host = host
 
     def stop_locked(self):

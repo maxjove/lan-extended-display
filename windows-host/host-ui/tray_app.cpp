@@ -78,6 +78,9 @@ bool g_sessionRestarting{false};
 bool g_diagnosticsEnabled{false};
 bool g_orphanCleanupCompleted{false};
 bool g_userStopping{false};
+bool g_logonConnectPending{false};
+bool g_preMounted{false};
+ULONGLONG g_nextLogonAttempt{0};
 bool g_recoveryArmed{false};
 bool g_recoveryPending{false};
 bool g_recoveryTargetWasOffline{false};
@@ -708,7 +711,6 @@ void loadTraySettings() {
     const std::string savedTarget = trimAscii(wideToUtf8(target));
     if (isValidIpv4(savedTarget)) {
         g_selectedClientIp = savedTarget;
-        rememberDevice(savedTarget, savedTarget, "saved");
     }
 }
 
@@ -925,10 +927,11 @@ bool requestDriverMonitorDestroy() {
 }
 
 void removeVirtualDisplayIfInstalled(HWND window, bool removeDevice = false) {
-    if (!g_virtualDisplayInstalled || g_virtualDisplayRemoving) {
+    if ((!g_virtualDisplayInstalled && !g_preMounted) || g_virtualDisplayRemoving) {
         return;
     }
     g_virtualDisplayRemoving = true;
+    g_preMounted = false;
     g_virtualDisplayInstalled = false;
     destroyVirtualMonitor(window);
     if (removeDevice) {
@@ -1015,7 +1018,7 @@ void rotateHostLog(const std::wstring& path) {
     }
 }
 
-bool startHost(HWND window) {
+bool startHost(HWND window, bool interactive = true) {
     if (hostStillRunning()) {
         logTray(L"host already running");
         return true;
@@ -1116,7 +1119,7 @@ bool startHost(HWND window) {
         g_hostStdout = nullptr;
         g_hostStderr = nullptr;
         logTray(L"CreateProcess failed gle=%lu", GetLastError());
-        MessageBoxW(nullptr, L"Cannot start led_host_app.exe. Keep tray and host executables in the same directory.", L"LAN Extended Display", MB_ICONERROR);
+        if (interactive) MessageBoxW(nullptr, L"Cannot start led_host_app.exe. Keep tray and host executables in the same directory.", L"LAN Extended Display", MB_ICONERROR);
         return false;
     }
 
@@ -1135,7 +1138,7 @@ bool startHost(HWND window) {
         GetExitCodeProcess(g_host.process.hProcess, &exitCode);
         logTray(L"host exited during startup exit=%lu", exitCode);
         hostStillRunning();
-        MessageBoxW(nullptr, L"Host exited during startup. The LED virtual display was not found; check led_host_app.err.log.", L"LAN Extended Display", MB_ICONERROR);
+        if (interactive) MessageBoxW(nullptr, L"Host exited during startup. The LED virtual display was not found; check led_host_app.err.log.", L"LAN Extended Display", MB_ICONERROR);
         return false;
     }
     HANDLE waitHandle = nullptr;
@@ -1317,7 +1320,8 @@ void pollRecovery(HWND window) {
     showBalloon(window, L"Extended display reconnecting", L"The host session was restarted and the Linux client was notified.");
 }
 
-void startExtendedDisplay(HWND window, const std::string& clientIp = {}) {
+void startExtendedDisplay(HWND window, const std::string& clientIp = {}, bool atLogon = false) {
+    if (!atLogon) g_logonConnectPending = false;
     const std::string targetIp = clientIp.empty() ? defaultTargetIp() : clientIp;
     logTray(L"start command received target=%ls", utf8ToWide(targetIp).c_str());
     if (targetIp.empty()) {
@@ -1343,8 +1347,9 @@ void startExtendedDisplay(HWND window, const std::string& clientIp = {}) {
         g_recoveryArmed = false;
         return;
     }
+    g_preMounted = false;
     g_virtualDisplayInstalled = true;
-    if (!startHost(window)) {
+    if (!startHost(window, !atLogon)) {
         logTray(L"start host failed; removing virtual monitor");
         g_recoveryArmed = false;
         removeVirtualDisplayIfInstalled(window);
@@ -1356,6 +1361,7 @@ void startExtendedDisplay(HWND window, const std::string& clientIp = {}) {
 }
 
 void stopExtendedDisplay(HWND window) {
+    g_logonConnectPending = false;
     logTray(L"stop command received");
     g_userStopping = true;
     g_recoveryArmed = false;
@@ -1609,7 +1615,7 @@ void showTrayMenu(HWND window) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(qualityMenu), L"Quality");
     AppendMenuW(menu, MF_STRING | (g_diagnosticsEnabled ? MF_CHECKED : 0), kMenuDiagnostics, L"Diagnostics");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (busy ? 0 : MF_GRAYED), kMenuStop, L"Stop extended display");
+    AppendMenuW(menu, MF_STRING | (busy || g_logonConnectPending ? 0 : MF_GRAYED), kMenuStop, L"Stop extended display");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kMenuInstallFirewall, L"Install firewall rules");
     AppendMenuW(menu, MF_STRING, kMenuOpenLog, L"Open log");
@@ -1628,10 +1634,32 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         addTrayIcon(window);
         startDiscovery();
         SetTimer(window, kMonitorTimerId, 2000, nullptr);
-        g_orphanCleanupCompleted = requestDriverMonitorDestroy();
+        if (g_logonConnectPending) {
+            HANDLE active = OpenEventW(SYNCHRONIZE, FALSE, kDriverActiveMonitorEventName);
+            if (active) {
+                g_preMounted = WaitForSingleObject(active, 0) == WAIT_OBJECT_0;
+                CloseHandle(active);
+            }
+            if (g_preMounted) logTray(L"adopting monitor requested before sign-in");
+            g_orphanCleanupCompleted = true;
+        } else {
+            g_orphanCleanupCompleted = requestDriverMonitorDestroy();
+        }
         return 0;
     case WM_TIMER:
         if (wParam == kMonitorTimerId) {
+            if (g_logonConnectPending && hostStillRunning() && hostControlClientConnected(g_selectedClientIp)) {
+                g_logonConnectPending = false;
+                g_recoveryArmed = true;
+                logTray(L"automatic logon connection established target=%ls", utf8ToWide(g_selectedClientIp).c_str());
+            }
+            if (g_logonConnectPending && !g_virtualDisplayInstalled && !hostStillRunning() &&
+                GetTickCount64() >= g_nextLogonAttempt && deviceSeenRecently(g_selectedClientIp)) {
+                g_nextLogonAttempt = GetTickCount64() + 15000;
+                if (waitForDriverControlEvents(0)) {
+                    startExtendedDisplay(window, g_selectedClientIp, true);
+                }
+            }
             pollRecovery(window);
         }
         if (wParam == kMonitorTimerId && g_virtualDisplayInstalled && !g_sessionRestarting && !hostStillRunning()) {
@@ -1780,7 +1808,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     g_singleInstanceMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
     if (g_singleInstanceMutex == nullptr) {
         return 1;
@@ -1793,6 +1821,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     loadTraySettings();
+    g_logonConnectPending = arguments && std::wstring(arguments) == L"--auto-extend" && !g_selectedClientIp.empty();
+    if (g_logonConnectPending) {
+        logTray(L"waiting for saved client at logon target=%ls", utf8ToWide(g_selectedClientIp).c_str());
+    }
     logTray(L"tray process starting");
     WNDCLASSW windowClass{};
     windowClass.lpfnWndProc = windowProc;
