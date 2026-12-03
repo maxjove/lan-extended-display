@@ -18,6 +18,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -368,7 +369,7 @@ bool sendUdpMessage(const std::string& targetIp, std::uint16_t port, const std::
     return sent == static_cast<int>(message.size());
 }
 
-bool queryHostControlTcpRow(DWORD state, const std::string& remoteIp = {}) {
+std::optional<bool> queryHostControlTcpRow(DWORD state, const std::string& remoteIp = {}) {
     DWORD size = 0;
     DWORD result = GetExtendedTcpTable(
         nullptr,
@@ -378,7 +379,7 @@ bool queryHostControlTcpRow(DWORD state, const std::string& remoteIp = {}) {
         TCP_TABLE_OWNER_PID_ALL,
         0);
     if (result != ERROR_INSUFFICIENT_BUFFER || size == 0) {
-        return false;
+        return std::nullopt;
     }
 
     std::vector<unsigned char> buffer(size);
@@ -392,7 +393,7 @@ bool queryHostControlTcpRow(DWORD state, const std::string& remoteIp = {}) {
         0);
     if (result != NO_ERROR) {
         logTray(L"GetExtendedTcpTable failed result=%lu", result);
-        return false;
+        return std::nullopt;
     }
 
     const DWORD hostPid = g_host.started ? g_host.process.dwProcessId : 0;
@@ -422,11 +423,11 @@ bool queryHostControlTcpRow(DWORD state, const std::string& remoteIp = {}) {
 }
 
 bool hostControlPortListening() {
-    return queryHostControlTcpRow(MIB_TCP_STATE_LISTEN);
+    return queryHostControlTcpRow(MIB_TCP_STATE_LISTEN).value_or(false);
 }
 
 bool hostControlClientConnected(const std::string& clientIp) {
-    return queryHostControlTcpRow(MIB_TCP_STATE_ESTAB, clientIp);
+    return queryHostControlTcpRow(MIB_TCP_STATE_ESTAB, clientIp).value_or(false);
 }
 
 bool waitForHostControlReady(DWORD timeoutMs) {
@@ -1220,9 +1221,16 @@ void pollRecovery(HWND window) {
 
     const DWORD now = GetTickCount();
     const bool targetOnline = deviceSeenRecently(g_selectedClientIp);
+    bool controlConnected = false;
+    if (hostRunning && !g_recoveryPending) {
+        const auto connected = queryHostControlTcpRow(MIB_TCP_STATE_ESTAB, g_selectedClientIp);
+        if (!connected.has_value()) {
+            return;  // Retry on the next poll before sending a disruptive reconnect.
+        }
+        controlConnected = *connected;
+    }
     // Only a continuously connected session can clear repeated failures.
-    if (g_recoveryAttempts > 0 && hostRunning && !g_recoveryPending && targetOnline &&
-        hostControlClientConnected(g_selectedClientIp)) {
+    if (g_recoveryAttempts > 0 && controlConnected) {
         if (g_recoveryHealthySince == 0) g_recoveryHealthySince = now;
         if (now - g_recoveryHealthySince >= kRecoveryHealthySessionMs) {
             logTray(L"recovery attempts reset after healthy session attempts=%d", g_recoveryAttempts);
@@ -1235,8 +1243,8 @@ void pollRecovery(HWND window) {
 
 
     if (!g_recoveryArmed) {
-        if (hostRunning && g_recoveryArmAfterTick != 0 &&
-            static_cast<LONG>(now - g_recoveryArmAfterTick) >= 0) {
+        if (controlConnected || (hostRunning && g_recoveryArmAfterTick != 0 &&
+            static_cast<LONG>(now - g_recoveryArmAfterTick) >= 0)) {
             g_recoveryArmed = true;
             g_recoveryTargetWasOffline = !targetOnline;
             logTray(L"auto recovery armed after stable session target=%ls", utf8ToWide(g_selectedClientIp).c_str());
@@ -1246,6 +1254,11 @@ void pollRecovery(HWND window) {
     }
 
     if (hostRunning && !g_recoveryPending) {
+        // Discovery can expire while the selected client is still receiving frames.
+        if (controlConnected) {
+            g_recoveryTargetWasOffline = false;
+            return;
+        }
         if (!targetOnline) {
             if (!g_recoveryTargetWasOffline) {
                 logTray(L"target client went offline target=%ls", utf8ToWide(g_selectedClientIp).c_str());
